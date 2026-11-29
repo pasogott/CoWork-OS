@@ -40,6 +40,12 @@ See [Release Notes 0.5.61](release-notes-0.5.61.md).
 - [x] Bots page with responsibilities (trigger, sources, mode, review boundary, budget; saved paused) and a per-bot work view
 - [x] Icon-rail sidebar (Home, Inbox, Bots, Automations, More) with a session panel, session search, and **Running** / **Needs you** filters
 - [x] Command menu (Cmd/Ctrl+K) over actions, loaded sessions, Settings sections and message text
+- [x] File search in the command menu: file names anywhere in the current workspace, opened in the file viewer
+- [x] Find in session (Cmd/Ctrl+F) and the open session's actions in the command menu
+- [x] Session diagnostics with copy and report issue; context meter in the composer; long pastes attached as a text file
+- [x] Dictation keeps a failed recording for Try again, with a setup checklist in Settings
+- [x] Connect card: sign in again to a signed-out MCP integration from inside a task (`connect_integration`)
+- [x] Click-to-edit in the web page viewer: pick an element, describe the change, send it to the task
 - [x] Searchable keyboard shortcut list (Cmd/Ctrl+/), session 1–9 and next-session-that-needs-you shortcuts, mark all sessions as read
 - [x] File tabs in the side panel, with a prompt before leaving unsaved changes
 - [x] Dictate into any app on macOS (Control+Shift+Space, pasted where the cursor is; off by default)
@@ -52,6 +58,7 @@ See [Release Notes 0.5.61](release-notes-0.5.61.md).
 - [x] Sidebar Group by activity: Needs you first, then by day across projects, with each finished session's result line
 - [x] Cmd+Shift+2 attaches the window in front (picture, title, address, read text) to the message box on macOS
 - [x] Steer now or send after this run for messages sent while the agent works (Cmd/Ctrl+Enter sends the other way; default in Settings)
+- [x] Run a message in a new background session while the agent works (Cmd/Ctrl+Shift+Enter)
 - [x] Opt-in Calm visual style with Library and Build views
 - [x] Sandboxed `cowork-preview://` web previews and the `preview_web_page` tool
 - [x] Interactive answer components, a per-task Cost panel with a $10 default cap, an Automation Library, and **Settings > Add tools**

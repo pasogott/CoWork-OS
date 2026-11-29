@@ -2,6 +2,7 @@ import { TaskComputerPanel } from "../TaskComputerPanel";
 import {
   Archive as ArchiveIcon,
   ArrowUp,
+  Bug,
   Check as CheckIcon,
   ChevronDown,
   ChevronRight,
@@ -176,6 +177,22 @@ import { shouldShowPersistentNeedsUserActionBanner } from "../../utils/task-comp
 import { getEffectiveTaskEventType } from "../../utils/task-event-compat";
 import { buildTaskTranscriptMarkdown } from "./task-transcript-markdown";
 import { announceSessionArchived } from "../../utils/session-archive-events";
+import { SESSION_FIND_PROMPT_KEY, requestSessionFind } from "../../utils/session-find";
+import { publishSessionCommands, type SessionCommand } from "../../utils/session-commands";
+import {
+  TASK_DIAGNOSTICS_EVENT,
+  hasTaskDiagnostics,
+  requestTaskDiagnostics,
+} from "../../utils/task-diagnostics";
+import { TaskDiagnosticsDialog } from "./TaskDiagnosticsDialog";
+import { ContextMeter } from "./ContextMeter";
+import {
+  appendPastedText,
+  isLongPaste,
+  isTooLargeToPaste,
+  pastedTextAttachment,
+} from "../../utils/pasted-text";
+import { getLatestContextUsage } from "../../utils/context-usage";
 import { promptForText } from "../TextPromptDialog";
 import { isActiveTaskStatus, isIdleFork } from "../../../shared/task-status";
 import { ipcErrorMessage } from "../../utils/ipc-error-message";
@@ -220,6 +237,8 @@ import type { SurfaceActionOrigin } from "../../../shared/answer-surfaces/action
 import type { BotConversationProjection } from "../../../shared/bot-lifecycle";
 import { BotGreetingTracker, toBotMessage, type BotMessage } from "../../../shared/bot-messages";
 import { isPactAuthorizationInputRequest } from "../../../shared/pact";
+import { isConnectorConnectInputRequest } from "../../../shared/connector-connect";
+import { ConnectorConnectCard } from "./ConnectorConnectCard";
 import { useHomeTodaySignals } from "../../hooks/useHomeTodaySignals";
 import { useTaskDisclosureIntents } from "../../hooks/useTaskDisclosureIntents";
 import type { TaskSurfaceKey } from "../../state/task-view-cache";
@@ -475,6 +494,7 @@ import type { WindowCaptureRequest } from "../../utils/window-capture";
 import {
   DEFAULT_RUNNING_SEND_MODE,
   isAlternateSendChord,
+  isBackgroundSendChord,
   runningSendHint,
   shouldWaitForTurn,
 } from "../../utils/running-send";
@@ -620,6 +640,11 @@ interface MainContentProps {
     fromEventId?: string;
     initialMessage?: string;
   }) => void | Promise<void>;
+  /**
+   * Cmd/Ctrl+Shift+Enter while the agent works: start a new session from this conversation
+   * that runs the message, and stay here. Resolves false when it could not start.
+   */
+  onSendInBackground?: (request: { taskId: string; message: string }) => Promise<boolean>;
   onStartOnboarding?: () => void;
   onStartFreshSession?: () => void;
   onCreateTask?: (
@@ -917,6 +942,7 @@ function MainContentComponent({
   onReleaseDraftAttachment,
   onSendMessage,
   onOpenSideChat,
+  onSendInBackground,
   onStartOnboarding,
   onStartFreshSession,
   onCreateTask,
@@ -1084,6 +1110,11 @@ function MainContentComponent({
   // Agent personality context for personalized messages
   const agentContext = useAgentContext();
   const [inputValue, setInputValue] = useState("");
+  // The latest long paste turned into a "Pasted text" file, so it can go back into the message.
+  const [pastedTextNotice, setPastedTextNotice] = useState<{
+    attachmentId: string;
+    text: string;
+  } | null>(null);
   const inputValueRef = useRef("");
   const [activeWelcomeSuggestionDraft, setActiveWelcomeSuggestionDraft] =
     useState<ActiveWelcomeSuggestionDraft | null>(null);
@@ -2443,6 +2474,14 @@ function MainContentComponent({
     [task, events, hasActiveChildren],
   );
   const alternateSendRef = useRef(false);
+  const backgroundSendRef = useRef(false);
+  // Send in background: while this session works, in the desktop app, for your own sessions.
+  const canSendInBackground =
+    isTaskWorking &&
+    Boolean(onSendInBackground && task?.id) &&
+    !remoteSession &&
+    !isBrowserHost &&
+    !isBotConversation;
   const isMacPlatform = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
 
   const composerPredictionRevision = useMemo(() => predictionRevision(rawEvents), [rawEvents]);
@@ -4755,7 +4794,25 @@ function MainContentComponent({
         }
       });
     }
-    if (clipboardFiles.length === 0) return;
+    if (clipboardFiles.length === 0) {
+      // A long paste becomes a "Pasted text" file so the message box stays readable.
+      const text = clipboardData?.getData("text/plain") ?? "";
+      if (!isLongPaste(text)) return;
+      event.preventDefault();
+      if (isTooLargeToPaste(text)) {
+        reportAttachmentError(
+          "That paste is too large to add. Save it as a file and attach the file instead.",
+        );
+        return;
+      }
+      const attachment = pastedTextAttachment(
+        text,
+        pendingAttachments.map((entry) => entry.name),
+      );
+      appendPendingAttachments([attachment], attachmentOwnerFenceRef.current.capture());
+      setPastedTextNotice({ attachmentId: attachment.id, text });
+      return;
+    }
     event.preventDefault();
     const isCurrentOwner = attachmentOwnerFenceRef.current.capture();
 
@@ -4781,11 +4838,35 @@ function MainContentComponent({
     }
   };
 
+  const pastedTextNoticeActive =
+    pastedTextNotice !== null &&
+    pendingAttachments.some((attachment) => attachment.id === pastedTextNotice.attachmentId);
   const renderAttachmentPanel = () => {
     if (pendingAttachments.length === 0 && !attachmentError) return null;
     return (
       <div className="attachment-panel">
         {attachmentError && <div className="attachment-error">{attachmentError}</div>}
+        {pastedTextNoticeActive && pastedTextNotice && (
+          <div className="attachment-paste-notice">
+            <span>Long paste added as a file.</span>
+            <button
+              type="button"
+              disabled={isUploadingAttachments}
+              onClick={() => {
+                handleRemoveAttachment(pastedTextNotice.attachmentId);
+                // Through the draft too, or the draft store puts the old text back.
+                pendingProgrammaticResizeRef.current = true;
+                const nextValue = appendPastedText(inputValue, pastedTextNotice.text);
+                setInputValue(nextValue);
+                recordDraftMutation(onDraftValueChange?.(nextValue));
+                setPastedTextNotice(null);
+                window.setTimeout(() => promptInputRef.current?.focus(), 0);
+              }}
+            >
+              Put it in the message instead
+            </button>
+          </div>
+        )}
         {pendingAttachments.length > 0 && (
           <div className="attachment-list">
             {pendingAttachments.map((attachment) => (
@@ -4841,6 +4922,8 @@ function MainContentComponent({
     // Cmd/Ctrl+Enter sets this just before calling; read it once so a later send is plain.
     const alternateSend = alternateSendRef.current;
     alternateSendRef.current = false;
+    const backgroundSend = backgroundSendRef.current;
+    backgroundSendRef.current = false;
     if (!permissionSettingsLoaded) {
       setAttachmentError("Loading access profiles. Try again in a moment.");
       return;
@@ -4989,6 +5072,49 @@ function MainContentComponent({
         taskId: task.id,
         ...(sideQuestion ? { initialMessage: sideQuestion } : {}),
       });
+      return;
+    }
+
+    // Cmd/Ctrl+Shift+Enter: the message runs in a new session forked from this one. Slash
+    // commands still run here.
+    if (
+      backgroundSend &&
+      canSendInBackground &&
+      task?.id &&
+      onSendInBackground &&
+      !appSlashCommand.matched &&
+      !goalSlashCommand.matched &&
+      !onboardingSlashCommand.matched
+    ) {
+      if (hasAttachments) {
+        setAttachmentError(
+          "A background session takes text only. Send attachments here, or remove them first.",
+        );
+        return;
+      }
+      if (!trimmedInput) return;
+      const backgroundMessage = trimmedInput;
+      pendingProgrammaticResizeRef.current = true;
+      setInputValue("");
+      void onDraftAccepted?.(draftRevision);
+      setIntegrationMentionSpans([]);
+      setMentionOpen(false);
+      setMentionQuery("");
+      setMentionTarget(null);
+      setModeSuggestions([]);
+      setActiveWelcomeSuggestionDraft(null);
+      setQuotedAssistantMessage(null);
+      setAttachmentError(null);
+      const started = await onSendInBackground({
+        taskId: task.id,
+        message: backgroundMessage,
+      }).catch(() => false);
+      if (!started) {
+        setInputValue((current) => current || backgroundMessage);
+        setAttachmentError(
+          "Couldn't start the background session. Your message is back in the box.",
+        );
+      }
       return;
     }
 
@@ -6163,6 +6289,13 @@ function MainContentComponent({
       }
     }
 
+    if (canSendInBackground && isBackgroundSendChord(e, isMacPlatform)) {
+      e.preventDefault();
+      backgroundSendRef.current = true;
+      void handleSend();
+      return;
+    }
+
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       alternateSendRef.current = isAlternateSendChord(e, isMacPlatform);
@@ -6984,6 +7117,159 @@ function MainContentComponent({
             "Routine creation is not available on this browser host.")
           : undefined));
 
+  // The same actions as the "…" menu, offered in the command menu (Cmd/Ctrl+K) while this
+  // session is on screen. Only actions available now are listed.
+  // How full the context was on the latest turn, for the composer's context meter.
+  const contextUsage = useMemo(
+    () => (task && !remoteSession ? getLatestContextUsage(events) : null),
+    [events, remoteSession, task],
+  );
+
+  // Session diagnostics: opened from a failure row, the "…" menu or the command menu.
+  const [showTaskDiagnostics, setShowTaskDiagnostics] = useState(false);
+  const diagnosticsTaskId = task?.id;
+  useEffect(() => {
+    setShowTaskDiagnostics(false);
+    if (!diagnosticsTaskId) return;
+    const open = () => setShowTaskDiagnostics(true);
+    window.addEventListener(TASK_DIAGNOSTICS_EVENT, open);
+    return () => window.removeEventListener(TASK_DIAGNOSTICS_EVENT, open);
+  }, [diagnosticsTaskId]);
+  const sessionHasDiagnostics = hasTaskDiagnostics(task);
+
+  const sessionCommandRunners = {
+    rename: handleTaskHeaderRename,
+    pin: handleTaskHeaderPin,
+    archive: handleTaskHeaderArchive,
+    fork: handleTaskHeaderFork,
+    sideChat: handleTaskHeaderSideChat,
+    routine: handleTaskHeaderAddAutomation,
+    copyMarkdown: () =>
+      copyTaskHeaderMenuText(isBotConversation ? botTranscriptMarkdown : taskMarkdown),
+    copyLink: () => copyTaskHeaderMenuText(botDeeplink),
+    copyDirectory: () => copyTaskHeaderMenuText(taskWorkingDirectory),
+  };
+  const sessionCommandRunnersRef = useRef(sessionCommandRunners);
+  sessionCommandRunnersRef.current = sessionCommandRunners;
+  const sessionCommandTaskId = task?.id;
+  const sessionCommandPinned = Boolean(task?.pinned);
+  const canMutateSessionFromMenu = !remoteSession && !taskHeaderTaskMutationUnavailableReason;
+  const sessionCommands = useMemo<SessionCommand[]>(() => {
+    if (!sessionCommandTaskId) return [];
+    const labels = getConversationActionLabels(isBotConversation);
+    const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
+    const run = (name: keyof typeof sessionCommandRunnersRef.current) => () => {
+      void sessionCommandRunnersRef.current[name]();
+    };
+    const commands: SessionCommand[] = [
+      {
+        id: "session-find",
+        title: "Find in session",
+        keywords: ["search", "find", "messages", "transcript"],
+        shortcut: isMac ? "⌘F" : "Ctrl+F",
+        run: requestSessionFind,
+      },
+    ];
+    if (canMutateSessionFromMenu && hasHostMethod("renameTask")) {
+      commands.push({
+        id: "session-rename",
+        title: labels.rename,
+        keywords: ["title", "name", "session"],
+        run: run("rename"),
+      });
+    }
+    if (canMutateSessionFromMenu && hasHostMethod("toggleTaskPin")) {
+      commands.push({
+        id: "session-pin",
+        title: sessionCommandPinned ? labels.unpin : labels.pin,
+        keywords: ["pin", "favorite", "keep", "session"],
+        run: run("pin"),
+      });
+    }
+    if (!taskHeaderForkUnavailableReason) {
+      commands.push({
+        id: "session-fork",
+        title: labels.fork,
+        keywords: ["branch", "copy", "duplicate", "session"],
+        run: run("fork"),
+      });
+      if (onOpenSideChat) {
+        commands.push({
+          id: "session-side-chat",
+          title: "Open side chat",
+          keywords: ["side", "ask", "question", "session"],
+          run: run("sideChat"),
+        });
+      }
+    }
+    if (!taskHeaderRoutineUnavailableReason) {
+      commands.push({
+        id: "session-routine",
+        title: "Create routine from this session",
+        keywords: ["automation", "schedule", "repeat", "routine"],
+        run: run("routine"),
+      });
+    }
+    commands.push(
+      {
+        id: "session-copy-markdown",
+        title: "Copy session as Markdown",
+        keywords: ["export", "transcript", "clipboard"],
+        run: run("copyMarkdown"),
+      },
+      {
+        id: "session-copy-link",
+        title: labels.copyLink,
+        keywords: ["link", "deeplink", "url", "share", "clipboard"],
+        run: run("copyLink"),
+      },
+    );
+    if (!isBotConversation && taskWorkingDirectory) {
+      commands.push({
+        id: "session-copy-directory",
+        title: "Copy working directory",
+        keywords: ["path", "folder", "cwd", "clipboard"],
+        run: run("copyDirectory"),
+      });
+    }
+    if (sessionHasDiagnostics) {
+      commands.push({
+        id: "session-diagnostics",
+        title: "Show session diagnostics",
+        keywords: ["error", "failed", "report", "bug", "issue", "debug"],
+        run: requestTaskDiagnostics,
+      });
+    }
+    if (
+      canMutateSessionFromMenu &&
+      hasHostMethod("archiveTask") &&
+      !taskHeaderArchiveBlockedByRunningWork
+    ) {
+      commands.push({
+        id: "session-archive",
+        title: labels.archive,
+        keywords: ["hide", "remove", "close", "session"],
+        run: run("archive"),
+      });
+    }
+    return commands;
+  }, [
+    canMutateSessionFromMenu,
+    isBotConversation,
+    onOpenSideChat,
+    sessionCommandPinned,
+    sessionCommandTaskId,
+    sessionHasDiagnostics,
+    taskHeaderArchiveBlockedByRunningWork,
+    taskHeaderForkUnavailableReason,
+    taskHeaderRoutineUnavailableReason,
+    taskWorkingDirectory,
+  ]);
+  useEffect(() => {
+    publishSessionCommands(sessionCommands);
+  }, [sessionCommands]);
+  useEffect(() => () => publishSessionCommands([]), []);
+
   const initialPromptEventId = useMemo(() => {
     if (!trimmedPrompt) return null;
     for (const event of events) {
@@ -7127,7 +7413,7 @@ function MainContentComponent({
       initialPromptAttachmentMetadata,
     );
     return (
-      <div className="chat-message user-message">
+      <div className="chat-message user-message" data-session-find-root={SESSION_FIND_PROMPT_KEY}>
         <UserMessageImageGallery
           attachments={initialPromptAttachmentMetadata}
           workspacePath={workspace?.path}
@@ -9074,6 +9360,20 @@ function MainContentComponent({
                       <ClipboardCopy size={17} aria-hidden="true" />
                       <span>Copy as Markdown</span>
                     </button>
+                    {sessionHasDiagnostics && (
+                      <button
+                        type="button"
+                        className="main-header-task-menu-item"
+                        role="menuitem"
+                        onClick={() => {
+                          closeTaskHeaderMenu();
+                          setShowTaskDiagnostics(true);
+                        }}
+                      >
+                        <Bug size={17} aria-hidden="true" />
+                        <span>Session diagnostics…</span>
+                      </button>
+                    )}
                     {isBotConversation ? (
                       <>
                         <button
@@ -9337,6 +9637,8 @@ function MainContentComponent({
         nextAction={nextActionScope}
       >
         <div className="main-body" ref={mainBodyRef} onScroll={handleScroll}>
+          {/* Find in session (Cmd/Ctrl+F) renders its bar here, pinned to the top. */}
+          <div className="session-find-host" data-session-find-host="" />
           {!isBotConversation && (
             <SelectionReplyPopover
               containerRef={mainBodyRef}
@@ -9681,7 +9983,15 @@ function MainContentComponent({
             inputRequest &&
             onSubmitInputRequest &&
             onDismissInputRequest &&
-            (isPactAuthorizationInputRequest(inputRequest) ? (
+            (isConnectorConnectInputRequest(inputRequest) ? (
+              // An integration sign-in: the integration connecting answers it, so the card only
+              // starts the sign-in, opens Settings or declines.
+              <ConnectorConnectCard
+                request={inputRequest}
+                onDecline={() => onDismissInputRequest(inputRequest.id)}
+                onOpenSettings={onOpenSettings ? () => onOpenSettings("mcp") : undefined}
+              />
+            ) : isPactAuthorizationInputRequest(inputRequest) ? (
               // A business sign-in is answered on the business's own page; the card can only
               // open that page or cancel.
               <Suspense
@@ -9952,6 +10262,7 @@ function MainContentComponent({
               {renderSlashDropdown()}
             </div>
             <div className="input-actions">
+              {contextUsage && <ContextMeter usage={contextUsage} />}
               {uiDensity === "focused" && (
                 <ModelDropdown
                   models={availableModels}
@@ -10036,7 +10347,7 @@ function MainContentComponent({
           </div>
           {isTaskWorking && !isBrowserHost && (
             <div className="composer-running-send-hint">
-              {runningSendHint(runningSendMode, isMacPlatform)}
+              {runningSendHint(runningSendMode, isMacPlatform, canSendInBackground)}
             </div>
           )}
           <div className="input-below-actions">
@@ -10200,6 +10511,13 @@ function MainContentComponent({
         <div className="footer-disclaimer">{agentContext.getMessage("disclaimer")}</div>
       </div>
 
+      {showTaskDiagnostics && task && (
+        <TaskDiagnosticsDialog
+          task={task}
+          events={events}
+          onClose={() => setShowTaskDiagnostics(false)}
+        />
+      )}
       {showTaskAutomationModal && task && (
         <Suspense fallback={null}>
           <TaskAutomationModal

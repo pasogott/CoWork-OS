@@ -130,6 +130,20 @@ export interface TraySettings {
   dictationShortcut: boolean;
 }
 
+/** What dictation into other apps needs, for the setup checklist under its setting. */
+export interface DictationSetupStatus {
+  /** Dictation into other apps exists on macOS only. */
+  supported: boolean;
+  enabled: boolean;
+  /** False while the setting is on but another app holds the shortcut. */
+  shortcutRegistered: boolean;
+  /** A speech-to-text provider is set up in Settings > Voice. */
+  transcriptionReady: boolean;
+  microphone: "granted" | "denied" | "not-determined" | "restricted" | "unknown";
+  /** Without it the text is copied instead of pasted. */
+  accessibility: boolean;
+}
+
 /**
  * What the window-capture shortcut sends to the renderer: the window's picture and a short
  * text note (app, window title, page address, text read from the picture), to attach to the
@@ -5332,6 +5346,11 @@ export interface RequestUserInputQuestion {
    * only, and the answer is still one of `options`.
    */
   actionCard?: ApprovalActionCard;
+  /**
+   * The integration a "connect" card asks the person to sign in to. Set only by the main
+   * process (src/shared/connector-connect.ts); the server connecting answers the card.
+   */
+  connector?: import("./connector-connect").ConnectorConnectTarget;
 }
 
 export interface RequestUserInputPreview {
@@ -8878,6 +8897,8 @@ export const IPC_CHANNELS = {
 
   // Tray (Menu Bar)
   TRAY_GET_SETTINGS: "tray:getSettings",
+  TRAY_GET_DICTATION_STATUS: "tray:getDictationStatus",
+  TRAY_REQUEST_DICTATION_MICROPHONE: "tray:requestDictationMicrophone",
   TRAY_SAVE_SETTINGS: "tray:saveSettings",
   TRAY_NEW_TASK: "tray:newTask",
   TRAY_SELECT_WORKSPACE: "tray:selectWorkspace",
@@ -9332,6 +9353,7 @@ export const IPC_CHANNELS = {
   // File Hub
   FILEHUB_LIST: "filehub:list",
   FILEHUB_SEARCH: "filehub:search",
+  FILEHUB_SEARCH_WORKSPACE: "filehub:search-workspace",
   FILEHUB_RECENT: "filehub:recent",
   FILEHUB_TRACK_ACCESS: "filehub:track-access",
   FILEHUB_SOURCES: "filehub:sources",

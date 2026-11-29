@@ -440,6 +440,7 @@ import type {
   TailscaleMode,
   TaskLabelListQuery,
   TraySettings,
+  DictationSetupStatus,
   TunnelProvider,
   TunnelStatus,
   TunnelStatusData,
@@ -2497,7 +2498,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 
   // Shell APIs
   openExternal: (url: string) => ipcRenderer.invoke(IPC_CHANNELS.SHELL_OPEN_EXTERNAL, url),
-  openSystemSettings: (target: "microphone" | "dictation") =>
+  openSystemSettings: (target: "microphone" | "dictation" | "accessibility") =>
     ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_OPEN_SETTINGS, target),
 
   getComposerPrediction: (
@@ -3888,6 +3889,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
 
   // Tray (Menu Bar) APIs
   getTraySettings: () => ipcRenderer.invoke(IPC_CHANNELS.TRAY_GET_SETTINGS),
+  getDictationStatus: () => ipcRenderer.invoke(IPC_CHANNELS.TRAY_GET_DICTATION_STATUS),
+  requestDictationMicrophone: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.TRAY_REQUEST_DICTATION_MICROPHONE),
   saveTraySettings: (settings: Partial<TraySettings>) =>
     ipcRenderer.invoke(IPC_CHANNELS.TRAY_SAVE_SETTINGS, settings),
 
@@ -5003,6 +5007,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
   listHubFiles: (options: Any) => ipcRenderer.invoke(IPC_CHANNELS.FILEHUB_LIST, options),
   searchHubFiles: (query: string, sources?: string[], workspaceId?: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.FILEHUB_SEARCH, { query, sources, workspaceId }),
+  searchWorkspaceFiles: (
+    request: import("../shared/workspace-file-search").WorkspaceFileSearchRequest,
+  ) => ipcRenderer.invoke(IPC_CHANNELS.FILEHUB_SEARCH_WORKSPACE, request),
   getRecentHubFiles: (limit?: number) => ipcRenderer.invoke(IPC_CHANNELS.FILEHUB_RECENT, limit),
   trackHubFileAccess: (file: import("./file-hub/types").UnifiedFile) =>
     ipcRenderer.invoke(IPC_CHANNELS.FILEHUB_TRACK_ACCESS, file),
@@ -5484,6 +5491,10 @@ export interface ElectronAPI {
     sources?: import("./file-hub/types").FileHubSource[],
     workspaceId?: string,
   ) => Promise<import("./file-hub/types").FileHubSearchResult[]>;
+  /** File names anywhere in the workspace; null when it has no folder on disk. */
+  searchWorkspaceFiles: (
+    request: import("../shared/workspace-file-search").WorkspaceFileSearchRequest,
+  ) => Promise<import("../shared/workspace-file-search").WorkspaceFileSearchResult | null>;
   getRecentHubFiles: (limit?: number) => Promise<import("./file-hub/types").UnifiedFile[]>;
   trackHubFileAccess: (file: import("./file-hub/types").UnifiedFile) => Promise<void>;
   getHubSources: () => Promise<import("./file-hub/types").FileHubSource[]>;
@@ -6100,7 +6111,7 @@ export interface ElectronAPI {
   onMailboxEvent: (callback: (event: MailboxEvent) => void) => () => void;
   openExternal: (url: string) => Promise<void>;
   openSystemSettings: (
-    target: "microphone" | "dictation",
+    target: "microphone" | "dictation" | "accessibility",
   ) => Promise<{ success: boolean; error?: string }>;
   createTask: (data: Any) => Promise<Any>;
   getTask: (id: string) => Promise<Any>;
@@ -7747,6 +7758,8 @@ export interface ElectronAPI {
   onComputerViewEvent: (callback: (state: ComputerViewState) => void) => () => void;
   // Tray (Menu Bar)
   getTraySettings: () => Promise<TraySettings>;
+  getDictationStatus: () => Promise<DictationSetupStatus>;
+  requestDictationMicrophone: () => Promise<DictationSetupStatus>;
   saveTraySettings: (
     settings: Partial<TraySettings>,
   ) => Promise<{ success: boolean; settings: TraySettings }>;

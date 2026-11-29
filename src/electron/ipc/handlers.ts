@@ -2,6 +2,7 @@ import {
   ExecutionEnvironmentSelectionSchema,
   environmentControlKey,
 } from "../../shared/execution-environment";
+import { injectWebElementPicker } from "../../shared/web-element-picker";
 import { ExecutionEnvironmentController } from "../environments/ExecutionEnvironmentController";
 import { getSafeStorage } from "../utils/safe-storage";
 import { mapBounded, WORKSPACE_READ_CONCURRENCY } from "../utils/bounded-concurrency";
@@ -698,7 +699,7 @@ type FileViewerRequestOptions = {
   includePdfBase64?: boolean;
   presentationRenderMode?: PptxPreviewRenderMode;
 };
-type MacSystemSettingsTarget = "microphone" | "dictation";
+type MacSystemSettingsTarget = "microphone" | "dictation" | "accessibility";
 
 let sharedPptxPreviewService: PptxPreviewService | null = null;
 
@@ -947,7 +948,7 @@ const generateTranscodedVideoPreviewDataUrl = async (
 };
 
 const isMacSystemSettingsTarget = (value: unknown): value is MacSystemSettingsTarget =>
-  value === "microphone" || value === "dictation";
+  value === "microphone" || value === "dictation" || value === "accessibility";
 
 const openMacSystemSettings = async (target: MacSystemSettingsTarget): Promise<void> => {
   const urlCandidates =
@@ -956,11 +957,16 @@ const openMacSystemSettings = async (target: MacSystemSettingsTarget): Promise<v
           "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
           "x-apple.systempreferences:com.apple.preference.security?Privacy",
         ]
-      : [
-          "x-apple.systempreferences:com.apple.Keyboard-Settings.extension?Dictation",
-          "x-apple.systempreferences:com.apple.preference.keyboard?Dictation",
-          "x-apple.systempreferences:com.apple.preference.keyboard",
-        ];
+      : target === "accessibility"
+        ? [
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            "x-apple.systempreferences:com.apple.preference.security?Privacy",
+          ]
+        : [
+            "x-apple.systempreferences:com.apple.Keyboard-Settings.extension?Dictation",
+            "x-apple.systempreferences:com.apple.preference.keyboard?Dictation",
+            "x-apple.systempreferences:com.apple.preference.keyboard",
+          ];
 
   for (const url of urlCandidates) {
     try {
@@ -972,7 +978,7 @@ const openMacSystemSettings = async (target: MacSystemSettingsTarget): Promise<v
   }
 
   const appleScriptCandidates: string[][] =
-    target === "microphone"
+    target === "microphone" || target === "accessibility"
       ? [
           [
             'tell application "System Settings" to activate',
@@ -3325,7 +3331,9 @@ export async function setupIpcHandlers(
             htmlContent = webPreview.htmlContent;
             // Served from cowork-preview:// so the page's own scripts can run.
             if (webPreview.canPreview && htmlContent) {
-              webPreviewUrl = createWebPreviewUrl(htmlContent);
+              // The served copy carries the dormant click-to-edit picker; htmlContent stays
+              // the file's own HTML.
+              webPreviewUrl = createWebPreviewUrl(injectWebElementPicker(htmlContent));
             }
             content = null; // HTML content is in htmlContent
             break;
@@ -12090,7 +12098,7 @@ function setupMCPHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.CAMOFOX_COPY_START_COMMAND, async (event) => {
     if (!fromTopFrame(event)) throw new Error("Not allowed.");
     checkRateLimit(IPC_CHANNELS.CAMOFOX_COPY_START_COMMAND);
-    clipboard.writeText(CamofoxSettingsManager.startCommandWithProxyPassword());
+    await clipboard.writeText(CamofoxSettingsManager.startCommandWithProxyPassword());
   });
 
   let camofoxTest: Promise<CamofoxConnectionResult> | null = null;
@@ -12153,6 +12161,18 @@ function setupMCPHandlers(): void {
     // Import trayManager lazily to avoid circular dependencies
     const { trayManager } = await import("../tray");
     return trayManager.getSettings();
+  });
+
+  // What the dictation shortcut needs, for the checklist under its setting. Takes no input.
+  ipcMain.handle(IPC_CHANNELS.TRAY_GET_DICTATION_STATUS, async () => {
+    const { trayManager } = await import("../tray");
+    return trayManager.getDictationStatus();
+  });
+
+  // Asks macOS for the microphone when it hasn't asked yet; otherwise reports the answer.
+  ipcMain.handle(IPC_CHANNELS.TRAY_REQUEST_DICTATION_MICROPHONE, async () => {
+    const { trayManager } = await import("../tray");
+    return trayManager.requestDictationMicrophone();
   });
 
   ipcMain.handle(IPC_CHANNELS.TRAY_SAVE_SETTINGS, async (_, settings) => {

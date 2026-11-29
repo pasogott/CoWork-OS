@@ -26,8 +26,14 @@ import {
   lazy,
   Suspense,
   startTransition,
+  useSyncExternalStore,
 } from "react";
 import { PulseConsentPrompt } from "./components/PulseConsentPrompt";
+import {
+  getSessionCommands,
+  runSessionCommand,
+  subscribeSessionCommands,
+} from "./utils/session-commands";
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { useReplayMode, type ReplayControls } from "./hooks/useReplayMode";
 import { useTaskDuration } from "./hooks/useTaskDuration";
@@ -328,6 +334,11 @@ const SideChatPanel = lazy(() =>
 );
 const TerminalTabsDock = lazy(() =>
   import("./components/TerminalTabsDock").then((module) => ({ default: module.TerminalTabsDock })),
+);
+const DocumentAwareFileModal = lazy(() =>
+  import("./components/DocumentAwareFileModal").then((module) => ({
+    default: module.DocumentAwareFileModal,
+  })),
 );
 const CommandMenu = lazy(() =>
   import("./components/CommandMenu/CommandMenu").then((module) => ({
@@ -991,6 +1002,7 @@ type SelectedTaskWorkspaceViewProps = {
     fromEventId?: string;
     initialMessage?: string;
   }) => Promise<void>;
+  onSendInBackground?: (request: { taskId: string; message: string }) => Promise<boolean>;
   onSendSideChatMessage: (message: string) => Promise<void>;
   onCloseSideChat: () => void;
   onOpenSideChatFullThread: (taskId: string) => void | Promise<void>;
@@ -1143,6 +1155,7 @@ const SelectedTaskWorkspaceView = memo(
     onSelectTask,
     onSendMessage,
     onOpenSideChat,
+    onSendInBackground,
     onSendSideChatMessage,
     onCloseSideChat,
     onOpenSideChatFullThread,
@@ -2001,6 +2014,7 @@ const SelectedTaskWorkspaceView = memo(
                     : undefined
                 }
                 onOpenSideChat={onOpenSideChat}
+                onSendInBackground={onSendInBackground}
                 onOpenChildAgentSidebar={openSpawnedAgentSidebar}
               />
             </Suspense>
@@ -2483,6 +2497,10 @@ export function App() {
   // The scope the menu opens on, and a counter that remounts it on every open.
   const [commandMenuScope, setCommandMenuScope] = useState<CommandMenuScope>("all");
   const [commandMenuOpenCount, setCommandMenuOpenCount] = useState(0);
+  // A workspace file opened from the command menu.
+  const [commandMenuFile, setCommandMenuFile] = useState<{ path: string; root: string } | null>(
+    null,
+  );
   // Sessions in the sidebar list, top to bottom, for Ctrl/Alt+1–9 and "next that needs you".
   const sidebarSessionOrderRef = useRef<readonly string[]>([]);
   const handleSidebarSessionOrderChange = useCallback((taskIds: readonly string[]) => {
@@ -8030,6 +8048,39 @@ export function App() {
   useEffect(() => {
     addToastRef.current = addToast;
   });
+
+  // Cmd/Ctrl+Shift+Enter while a session works: a new session starts from this conversation
+  // and runs the message, while you stay where you are.
+  const handleSendInBackground = useCallback(
+    async ({ taskId, message }: { taskId: string; message: string }): Promise<boolean> => {
+      if (!hasHostMethod("forkTaskSession")) return false;
+      try {
+        const forked = (await window.electronAPI.forkTaskSession({
+          taskId,
+          branchLabel: "background",
+          initialMessage: message,
+        })) as Task | null;
+        if (!forked?.id) return false;
+        void refreshTaskLists();
+        addToastRef.current({
+          type: "success",
+          title: "Running in the background",
+          message: forked.title,
+          taskId: forked.id,
+          action: {
+            label: "Open",
+            callback: () => handleSelectTaskFromShell(forked.id),
+            dismissOnClick: true,
+          },
+        });
+        return true;
+      } catch (error) {
+        console.error("Failed to send in background:", error);
+        return false;
+      }
+    },
+    [handleSelectTaskFromShell, refreshTaskLists],
+  );
   const notifySidebarDestinationUnavailable = useCallback((label: string) => {
     addToastRef.current({
       id: "sidebar-destination-unavailable",
@@ -8250,6 +8301,7 @@ export function App() {
   );
 
   // Command menu (Cmd/Ctrl+K): actions, loaded sessions, Settings sections and message text.
+  const sessionCommands = useSyncExternalStore(subscribeSessionCommands, getSessionCommands);
   const commandMenuActions = useMemo<CommandMenuActionSpec[]>(() => {
     const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
     return [
@@ -8297,8 +8349,18 @@ export function App() {
         shortcut: isMac ? "⌘/" : "Ctrl+/",
         action: { type: "show-shortcuts" },
       },
+      // Actions on the session on screen: rename, pin, fork, copy as Markdown…
+      ...(currentView === "main" && selectedTaskId
+        ? sessionCommands.map((command) => ({
+            id: command.id,
+            title: command.title,
+            keywords: command.keywords,
+            shortcut: command.shortcut,
+            action: { type: "session-command" as const, id: command.id },
+          }))
+        : []),
     ];
-  }, [sidebarDestinationContext]);
+  }, [currentView, selectedTaskId, sessionCommands, sidebarDestinationContext]);
   const keyboardShortcuts = useMemo(
     () =>
       buildKeyboardShortcuts(typeof navigator !== "undefined" && /Mac/i.test(navigator.platform)),
@@ -8344,6 +8406,9 @@ export function App() {
       else if (action.type === "mark-all-read") setUnseenCompletedTaskIds([]);
       // The menu closes after running a row; reopen it on the shortcut list.
       else if (action.type === "show-shortcuts") queueMicrotask(() => openCommandMenu("shortcuts"));
+      // After the menu closes, so a rename dialog or the find bar gets the focus.
+      else if (action.type === "session-command")
+        queueMicrotask(() => runSessionCommand(action.id));
       else handleSidebarNavigate(action.destination as SidebarDestinationId);
     },
     [goToNextAttentionSession, handleSidebarNavigate, openCommandMenu],
@@ -9471,6 +9536,9 @@ export function App() {
                   onSelectTask={handleSelectTaskFromShell}
                   onSendMessage={handleSendMessage}
                   onOpenSideChat={hasHostMethod("forkTaskSession") ? handleOpenSideChat : undefined}
+                  onSendInBackground={
+                    hasHostMethod("forkTaskSession") ? handleSendInBackground : undefined
+                  }
                   onSendSideChatMessage={handleSendSideChatMessage}
                   onCloseSideChat={handleCloseSideChat}
                   onOpenSideChatFullThread={handleOpenSideChatFullThread}
@@ -9645,6 +9713,16 @@ export function App() {
             onOpenSession={handleSelectTaskFromShell}
             onOpenMessageHit={(taskId) => void openTaskById(taskId)}
             onOpenSettingsTab={handleCommandMenuOpenSettingsTab}
+            onOpenFile={hasHostMethod("searchWorkspaceFiles") ? setCommandMenuFile : undefined}
+          />
+        </Suspense>
+      )}
+      {commandMenuFile && (
+        <Suspense fallback={null}>
+          <DocumentAwareFileModal
+            filePath={commandMenuFile.path}
+            workspacePath={commandMenuFile.root}
+            onClose={() => setCommandMenuFile(null)}
           />
         </Suspense>
       )}

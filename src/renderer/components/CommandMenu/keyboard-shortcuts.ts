@@ -28,7 +28,7 @@ const SHORTCUTS: readonly ShortcutDefinition[] = [
     title: "Open the command menu",
     keys: mod("⌘K", "Ctrl+K"),
     where: "Anywhere",
-    keywords: ["search", "find", "palette", "jump"],
+    keywords: ["search", "find", "palette", "jump", "files"],
   },
   {
     id: "shortcut-list",
@@ -110,6 +110,13 @@ const SHORTCUTS: readonly ShortcutDefinition[] = [
     where: "Session",
     keywords: ["web", "workbench", "fullscreen"],
   },
+  {
+    id: "find-in-session",
+    title: "Find in session",
+    keys: mod("⌘F", "Ctrl+F"),
+    where: "Session",
+    keywords: ["search", "messages", "transcript", "next match"],
+  },
 
   // Composer
   { id: "send", title: "Send message", keys: same("Enter"), where: "Composer" },
@@ -126,6 +133,13 @@ const SHORTCUTS: readonly ShortcutDefinition[] = [
     keys: mod("⌘Enter", "Ctrl+Enter"),
     where: "Composer",
     keywords: ["queue", "steer", "later", "after", "running", "interrupt"],
+  },
+  {
+    id: "send-in-background",
+    title: "While the agent works: run the message in a new background session",
+    keys: mod("⌘⇧Enter", "Ctrl+Shift+Enter"),
+    where: "Composer",
+    keywords: ["background", "parallel", "fork", "running", "side", "new session"],
   },
   {
     id: "accept-suggestion",
