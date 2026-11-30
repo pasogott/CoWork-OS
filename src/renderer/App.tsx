@@ -37,6 +37,7 @@ import {
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { useReplayMode, type ReplayControls } from "./hooks/useReplayMode";
 import { useTaskDuration } from "./hooks/useTaskDuration";
+import { useMeetingRecorder } from "./hooks/useMeetingRecorder";
 import { useComposerDraft } from "./hooks/useComposerDraft";
 import { useThreadModelSelection } from "./hooks/useThreadModelSelection";
 import { useAttentionSnapshot } from "./hooks/useAttentionSnapshot";
@@ -365,6 +366,11 @@ const WebArtifactViewer = lazy(() =>
     default: module.WebArtifactViewer,
   })),
 );
+const SecurityFindingsViewer = lazy(() =>
+  import("./components/SecurityFindings/SecurityFindingsViewer").then((module) => ({
+    default: module.SecurityFindingsViewer,
+  })),
+);
 import { BrowserWorkbenchDock } from "./components/BrowserWorkbench/BrowserWorkbenchDock";
 import { ArtifactTabsBar } from "./components/ArtifactTabsBar";
 import {
@@ -433,7 +439,7 @@ const SPREADSHEET_SIDEBAR_MIN_WIDTH = RESIZABLE_SIDEBAR_MIN_WIDTH;
 /** Conversation column width beside an open artifact in the calm theme. */
 const CALM_CHAT_COLUMN_WIDTH = 400;
 const SPREADSHEET_SIDEBAR_WIDTH_STORAGE_KEY = "cowork:spreadsheetSidebarWidth";
-type ActiveArtifactKind = "spreadsheet" | "document" | "presentation" | "webpage";
+type ActiveArtifactKind = ArtifactTab["kind"];
 type BrowserWorkbenchOpenRequest = {
   requestId: string;
   taskId: string;
@@ -1194,6 +1200,9 @@ const SelectedTaskWorkspaceView = memo(
       path: string;
       mode: "sidebar" | "fullscreen";
     } | null>(null);
+    // The file showing now, for openers that file chips may hold from an earlier render.
+    const spreadsheetArtifactRef = useRef(spreadsheetArtifact);
+    spreadsheetArtifactRef.current = spreadsheetArtifact;
     const [browserWorkbench, setBrowserWorkbench] = useState<{
       sessionId: string;
       /** URL of the latest open request; the workbench opens it once per requestId. */
@@ -1260,7 +1269,7 @@ const SelectedTaskWorkspaceView = memo(
     );
     const openArtifact = useCallback(
       (kind: ArtifactTab["kind"], path: string) => {
-        const current = spreadsheetArtifact;
+        const current = spreadsheetArtifactRef.current;
         if (current?.path === path && current.kind === kind) {
           prepareArtifactSidebar();
           return;
@@ -1281,7 +1290,7 @@ const SelectedTaskWorkspaceView = memo(
         );
         showArtifact({ kind, path }, current?.mode ?? "sidebar");
       },
-      [prepareArtifactSidebar, showArtifact, spreadsheetArtifact],
+      [prepareArtifactSidebar, showArtifact],
     );
     const openSpreadsheetArtifact = useCallback(
       (path: string) => openArtifact("spreadsheet", path),
@@ -1297,6 +1306,10 @@ const SelectedTaskWorkspaceView = memo(
     );
     const openWebArtifact = useCallback(
       (path: string) => openArtifact("webpage", path),
+      [openArtifact],
+    );
+    const openSecurityFindings = useCallback(
+      (path: string) => openArtifact("security-findings", path),
       [openArtifact],
     );
     const selectArtifactTab = useCallback(
@@ -1881,6 +1894,8 @@ const SelectedTaskWorkspaceView = memo(
                 />
               ) : spreadsheetArtifact.kind === "webpage" ? (
                 <WebArtifactViewer {...artifactViewerProps} refreshKey={artifactRefreshKey} />
+              ) : spreadsheetArtifact.kind === "security-findings" ? (
+                <SecurityFindingsViewer {...artifactViewerProps} refreshKey={artifactRefreshKey} />
               ) : (
                 <SpreadsheetArtifactViewer {...artifactViewerProps} taskId={task?.id} />
               )}
@@ -2003,6 +2018,7 @@ const SelectedTaskWorkspaceView = memo(
                 onOpenDocumentArtifact={openDocumentArtifact}
                 onOpenPresentationArtifact={openPresentationArtifact}
                 onOpenWebArtifact={openWebArtifact}
+                onOpenSecurityFindings={openSecurityFindings}
                 onOpenBrowserWorkbenchSidebar={
                   canUseInteractiveBrowser && task && workspace?.path && !remoteTaskView
                     ? openEmptyBrowserWorkbenchSidebar
@@ -2099,6 +2115,7 @@ const SelectedTaskWorkspaceView = memo(
                         onOpenDocumentArtifact={openDocumentArtifact}
                         onOpenPresentationArtifact={openPresentationArtifact}
                         onOpenWebArtifact={openWebArtifact}
+                        onOpenSecurityFindings={openSecurityFindings}
                       />
                     ) : visibleBrowserWorkbench && task ? (
                       <div className="browser-workbench-slot" ref={setBrowserWorkbenchSlot} />
@@ -2151,6 +2168,7 @@ const SelectedTaskWorkspaceView = memo(
                   onOpenDocumentArtifact={openDocumentArtifact}
                   onOpenPresentationArtifact={openPresentationArtifact}
                   onOpenWebArtifact={openWebArtifact}
+                  onOpenSecurityFindings={openSecurityFindings}
                   rendererPerfLoggingEnabled={rendererPerfLoggingEnabled}
                   costReceiptEnabled={costReceiptEnabled}
                   subAgentStatsEnabled={subAgentStatsEnabled}
@@ -8302,6 +8320,10 @@ export function App() {
 
   // Command menu (Cmd/Ctrl+K): actions, loaded sessions, Settings sections and message text.
   const sessionCommands = useSyncExternalStore(subscribeSessionCommands, getSessionCommands);
+  const meetingRecorder = useMeetingRecorder();
+  const meetingRecorderState = meetingRecorder.available
+    ? (meetingRecorder.status?.state ?? "idle")
+    : null;
   const commandMenuActions = useMemo<CommandMenuActionSpec[]>(() => {
     const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
     return [
@@ -8342,6 +8364,25 @@ export function App() {
         keywords: ["clear", "unread", "dots", "seen"],
         action: { type: "mark-all-read" },
       },
+      ...(meetingRecorderState === "idle"
+        ? [
+            {
+              id: "meeting-recorder-start",
+              title: "Record a meeting",
+              keywords: ["meeting", "record", "transcript", "notes", "call", "audio"],
+              action: { type: "meeting-recorder" as const, command: "start" as const },
+            },
+          ]
+        : meetingRecorderState === "recording"
+          ? [
+              {
+                id: "meeting-recorder-stop",
+                title: "Stop recording the meeting and save it",
+                keywords: ["meeting", "record", "stop", "save"],
+                action: { type: "meeting-recorder" as const, command: "stop" as const },
+              },
+            ]
+          : []),
       {
         id: "show-shortcuts",
         title: "Keyboard shortcuts",
@@ -8360,7 +8401,13 @@ export function App() {
           }))
         : []),
     ];
-  }, [currentView, selectedTaskId, sessionCommands, sidebarDestinationContext]);
+  }, [
+    currentView,
+    meetingRecorderState,
+    selectedTaskId,
+    sessionCommands,
+    sidebarDestinationContext,
+  ]);
   const keyboardShortcuts = useMemo(
     () =>
       buildKeyboardShortcuts(typeof navigator !== "undefined" && /Mac/i.test(navigator.platform)),
@@ -8404,6 +8451,25 @@ export function App() {
       else if (action.type === "open-settings") setCurrentView("settings");
       else if (action.type === "next-attention-session") goToNextAttentionSession();
       else if (action.type === "mark-all-read") setUnseenCompletedTaskIds([]);
+      else if (action.type === "meeting-recorder") {
+        const command =
+          action.command === "start"
+            ? window.electronAPI.startMeetingRecording()
+            : window.electronAPI.stopMeetingRecording();
+        void command
+          .then((status) => {
+            if (action.command === "start" && status.lastError) {
+              addToastRef.current({ type: "error", title: status.lastError, durationMs: 5000 });
+            }
+          })
+          .catch((error: unknown) =>
+            addToastRef.current({
+              type: "error",
+              title: error instanceof Error ? error.message : "The meeting recorder failed.",
+              durationMs: 5000,
+            }),
+          );
+      }
       // The menu closes after running a row; reopen it on the shortcut list.
       else if (action.type === "show-shortcuts") queueMicrotask(() => openCommandMenu("shortcuts"));
       // After the menu closes, so a rename dialog or the find bar gets the focus.

@@ -94,6 +94,11 @@ import * as os from "os";
 import { randomBytes } from "crypto";
 import { IPC_CHANNELS as SHARED_IPC_CHANNELS, isTempWorkspaceId } from "../shared/types";
 import type {
+  SecurityFindingsResult,
+  SecurityTriageResult,
+  TriageStatus,
+} from "../shared/security-findings";
+import type {
   AgentImportDetection,
   AgentImportPreview,
   AgentImportRequest,
@@ -106,6 +111,7 @@ import type { BotCapabilitiesRequest, BotCapabilitySummary } from "../shared/bot
 import type {
   ChannelHealthResponse,
   MeetingArtifactProvider,
+  MeetingRecorderStatus,
   MeetingArtifactSummary,
   TeamsMeetingSettingsUpdate,
   TeamsMeetingSettingsView,
@@ -1575,6 +1581,21 @@ contextBridge.exposeInMainWorld("electronAPI", {
     options?: ReadFileForViewerOptions,
   ) =>
     ipcRenderer.invoke(IPC_CHANNELS.FILE_READ_FOR_VIEWER, { filePath, workspacePath, ...options }),
+  loadSecurityFindings: (data: { filePath: string; workspacePath: string }) =>
+    ipcRenderer.invoke(
+      IPC_CHANNELS.SECURITY_FINDINGS_LOAD,
+      data,
+    ) as Promise<SecurityFindingsResult>,
+  setSecurityFindingTriage: (data: {
+    filePath: string;
+    workspacePath: string;
+    fingerprint: string;
+    status: TriageStatus | "open";
+  }) =>
+    ipcRenderer.invoke(
+      IPC_CHANNELS.SECURITY_FINDINGS_SET_TRIAGE,
+      data,
+    ) as Promise<SecurityTriageResult>,
   updateSpreadsheetFile: (data: {
     filePath: string;
     workspacePath: string;
@@ -3313,6 +3334,18 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke(IPC_CHANNELS.MEETINGS_DOWNLOAD_RECORDING, { artifactId, recordingId }),
   revealMeetingArtifact: (id: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.MEETINGS_REVEAL_ARTIFACT, id),
+  deleteMeetingArtifact: (id: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEETINGS_DELETE_ARTIFACT, id),
+  getMeetingRecorderStatus: () => ipcRenderer.invoke(IPC_CHANNELS.MEETING_RECORDER_GET_STATUS),
+  startMeetingRecording: () => ipcRenderer.invoke(IPC_CHANNELS.MEETING_RECORDER_START),
+  stopMeetingRecording: () => ipcRenderer.invoke(IPC_CHANNELS.MEETING_RECORDER_STOP),
+  writeMeetingNotes: (artifactId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEETING_RECORDER_WRITE_NOTES, artifactId),
+  onMeetingRecorderChanged: (callback: (status: MeetingRecorderStatus) => void) => {
+    const listener = (_: Any, status: MeetingRecorderStatus) => callback(status);
+    ipcRenderer.on(IPC_CHANNELS.MEETING_RECORDER_CHANGED, listener);
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.MEETING_RECORDER_CHANGED, listener);
+  },
   onMeetingArtifactsChanged: (callback: () => void) => {
     const listener = () => callback();
     ipcRenderer.on(IPC_CHANNELS.MEETINGS_CHANGED, listener);
@@ -5557,6 +5590,16 @@ export interface ElectronAPI {
     workspacePath?: string,
     options?: ReadFileForViewerOptions,
   ) => Promise<FileViewerResult>;
+  loadSecurityFindings: (data: {
+    filePath: string;
+    workspacePath: string;
+  }) => Promise<SecurityFindingsResult>;
+  setSecurityFindingTriage: (data: {
+    filePath: string;
+    workspacePath: string;
+    fingerprint: string;
+    status: TriageStatus | "open";
+  }) => Promise<SecurityTriageResult>;
   updateSpreadsheetFile: (data: {
     filePath: string;
     workspacePath: string;
@@ -6823,6 +6866,13 @@ export interface ElectronAPI {
   ) => Promise<{ summary: MeetingArtifactSummary; markdown: string } | null>;
   downloadMeetingRecording: (artifactId: string, recordingId: string) => Promise<string>;
   revealMeetingArtifact: (id: string) => Promise<void>;
+  /** Deletes a meeting recorded on this computer; false for any other. */
+  deleteMeetingArtifact: (id: string) => Promise<boolean>;
+  getMeetingRecorderStatus: () => Promise<MeetingRecorderStatus>;
+  startMeetingRecording: () => Promise<MeetingRecorderStatus>;
+  stopMeetingRecording: () => Promise<MeetingRecorderStatus>;
+  writeMeetingNotes: (artifactId: string) => Promise<{ taskId: string } | null>;
+  onMeetingRecorderChanged: (callback: (status: MeetingRecorderStatus) => void) => () => void;
   onMeetingArtifactsChanged: (callback: () => void) => () => void;
   getGatewayUsers: (channelId: string) => Promise<Any[]>;
   getGatewayChats: (channelId: string) => Promise<Array<{ chatId: string; lastTimestamp: number }>>;

@@ -393,6 +393,7 @@ import { SearchProviderFactory, SearchSettings, SearchProviderType } from "../ag
 import { TerminalPtyManager } from "../terminal/TerminalPtyManager";
 import { assertTerminalShellAllowed } from "../terminal/terminal-shell-policy";
 import { setupTerminalBlockRunHandlers } from "./terminal-block-run-handlers";
+import { setupSecurityFindingsHandlers } from "./security-findings-handlers";
 import { setupAgentTerminalHandlers } from "./agent-terminal-handlers";
 import { normalizeTerminalAttachInput } from "../terminal/terminal-input-policy";
 import { ChannelGateway } from "../gateway";
@@ -1247,6 +1248,9 @@ rateLimiter.configure(IPC_CHANNELS.MISSION_BOARD_CREATE_WORKFLOW, RATE_LIMIT_CON
 rateLimiter.configure(IPC_CHANNELS.MISSION_BOARD_GET_WORKFLOW, RATE_LIMIT_CONFIGS.frequent);
 rateLimiter.configure(IPC_CHANNELS.MISSION_BOARD_CANCEL_WORKFLOW, RATE_LIMIT_CONFIGS.limited);
 rateLimiter.configure(IPC_CHANNELS.TASK_SEND_MESSAGE, RATE_LIMIT_CONFIGS.expensive);
+rateLimiter.configure(IPC_CHANNELS.MEETING_RECORDER_START, RATE_LIMIT_CONFIGS.standard);
+rateLimiter.configure(IPC_CHANNELS.MEETING_RECORDER_STOP, RATE_LIMIT_CONFIGS.standard);
+rateLimiter.configure(IPC_CHANNELS.MEETING_RECORDER_WRITE_NOTES, RATE_LIMIT_CONFIGS.expensive);
 rateLimiter.configure(IPC_CHANNELS.TASK_EDIT_QUEUED_INPUT, RATE_LIMIT_CONFIGS.limited);
 rateLimiter.configure(IPC_CHANNELS.TASK_QUEUED_INPUTS, RATE_LIMIT_CONFIGS.frequent);
 rateLimiter.configure(IPC_CHANNELS.TASK_STEP_FEEDBACK, RATE_LIMIT_CONFIGS.limited);
@@ -4670,6 +4674,14 @@ export async function setupIpcHandlers(
       touchTempWorkspaceLease(id);
     }
     return workspaceRepo.findById(id);
+  });
+
+  // Security findings workbench: only files inside a workspace the person set up. The
+  // person's decisions live in the app's own folder, outside every workspace.
+  setupSecurityFindingsHandlers({
+    listWorkspacePaths: async () =>
+      (await workspaceRepo.findAll()).map((workspace) => workspace.path).filter(Boolean),
+    storeDir: path.join(_app.getPath("userData"), "security-findings"),
   });
 
   // Run buttons on shell code blocks in answers: authorized and audited per conversation.
@@ -12309,6 +12321,31 @@ function setupMCPHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.TRAY_REQUEST_DICTATION_MICROPHONE, async () => {
     const { trayManager } = await import("../tray");
     return trayManager.requestDictationMicrophone();
+  });
+
+  // The meeting recorder. Start and stop take no input; the person starts it from their own
+  // window, and the pill on screen shows it is recording for as long as it does.
+  ipcMain.handle(IPC_CHANNELS.MEETING_RECORDER_GET_STATUS, async () => {
+    const { trayManager } = await import("../tray");
+    return trayManager.getMeetingRecorderStatus();
+  });
+  ipcMain.handle(IPC_CHANNELS.MEETING_RECORDER_START, async () => {
+    checkRateLimit(IPC_CHANNELS.MEETING_RECORDER_START);
+    const { trayManager } = await import("../tray");
+    return trayManager.startMeetingRecording();
+  });
+  ipcMain.handle(IPC_CHANNELS.MEETING_RECORDER_STOP, async () => {
+    checkRateLimit(IPC_CHANNELS.MEETING_RECORDER_STOP);
+    const { trayManager } = await import("../tray");
+    return trayManager.stopMeetingRecording();
+  });
+  ipcMain.handle(IPC_CHANNELS.MEETING_RECORDER_WRITE_NOTES, async (_event, artifactId: unknown) => {
+    checkRateLimit(IPC_CHANNELS.MEETING_RECORDER_WRITE_NOTES);
+    if (typeof artifactId !== "string" || !/^local:[A-Za-z0-9_-]{8,128}$/.test(artifactId)) {
+      throw new Error("Only a meeting recorded on this computer can have notes written here.");
+    }
+    const { trayManager } = await import("../tray");
+    return trayManager.writeMeetingNotes(artifactId);
   });
 
   ipcMain.handle(IPC_CHANNELS.TRAY_SAVE_SETTINGS, async (_, settings) => {
