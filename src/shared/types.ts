@@ -1807,7 +1807,8 @@ export type ToolType =
   | "task_history"
   | "task_events"
   | "watchdog_status"
-  | "task_get";
+  | "task_get"
+  | "session_read";
 
 export type ApprovalType =
   | "delete_file"
@@ -2044,6 +2045,8 @@ export const TOOL_GROUPS = {
     "task_history",
     "task_events",
     "task_get",
+    // Reads an earlier session's conversation (only one the user mentioned)
+    "session_read",
     // Privacy-sensitive: exposes prior chat logs across chats
     "channel_list_chats",
     "channel_history",
@@ -2297,6 +2300,7 @@ export const TOOL_RISK_LEVELS: Record<ToolType, ToolRiskLevel> = {
   task_events: "read",
   watchdog_status: "read",
   task_get: "read",
+  session_read: "read",
 };
 
 /**
@@ -8598,6 +8602,9 @@ export const IPC_CHANNELS = {
   PROTECTED_CREDENTIAL_REQUEST_DENY: "protectedCredential:requestDeny",
   PROTECTED_CREDENTIAL_LIST: "protectedCredential:list",
   PROTECTED_CREDENTIAL_REVOKE: "protectedCredential:revoke",
+  PROTECTED_CREDENTIAL_ADD: "protectedCredential:add",
+  PROTECTED_CREDENTIAL_UPDATE_DESTINATIONS: "protectedCredential:updateDestinations",
+  PROTECTED_CREDENTIAL_DELETE: "protectedCredential:delete",
   INPUT_REQUEST_LIST: "inputRequest:list",
   INPUT_REQUEST_DRAFT_REVIEW: "inputRequest:draftReview",
   INPUT_REQUEST_RESPOND: "inputRequest:respond",
@@ -13265,6 +13272,12 @@ export interface VoiceSettings {
 
   /** Enable audio feedback sounds */
   audioFeedback: boolean;
+
+  /**
+   * The microphone to record from, by its name (see shared/microphone-choice.ts); unset for
+   * the system default. Used by the message box, dictation, voice tasks and the meeting recorder.
+   */
+  microphoneLabel?: string;
 }
 
 /**

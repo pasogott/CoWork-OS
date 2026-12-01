@@ -492,6 +492,8 @@ import {
   normalizeTaskDomain,
 } from "./tool-policy-engine";
 import { MEETING_ARTIFACT_TOOLS, hasMeetingArtifactIntent } from "./meeting-tool-intent";
+import { CREDENTIAL_REQUEST_TOOL, hasCredentialIntent } from "./credential-tool-intent";
+import { mentionsSession, sessionIdsInText } from "./tools/session-read";
 import { userTypedFollowUpText } from "./follow-up-provenance";
 import { userTypedWords } from "./user-typed-words";
 import { listAttachedFilePaths } from "./runtime/composer-draft-sent-check";
@@ -1153,6 +1155,8 @@ const PARALLEL_TOOL_CALL_EXPLICIT_DENYLIST = new Set<string>([
   "request_user_input",
   // Waits on the person signing in; never run beside other calls.
   "connect_integration",
+  // Waits on the person adding a secret.
+  "request_protected_credential",
   "integration_setup",
   "browser_click",
   "browser_fill",
@@ -1353,6 +1357,11 @@ export class TaskExecutor {
    * sent it. The title is left out: a model rewrites it (task-title-generator.ts).
    */
   private userAuthoredTaskText = "";
+  /**
+   * Sessions the user mentioned in their own words in this task (cowork://tasks/<id> links in
+   * the typed prompt or typed follow-ups): the only ones session_read may open.
+   */
+  private readonly mentionedSessionIds = new Set<string>();
   /**
    * The task's swarm while its `swarm` layer is on and it is not a verifier (phase 5 §2):
    * swarm_note is offered and may cross the plan gate. Updated with every policy decision.
@@ -2887,6 +2896,7 @@ export class TaskExecutor {
       canonical === "task_events" ||
       canonical === "task_history" ||
       canonical === "task_get" ||
+      canonical === "session_read" ||
       canonical === "tool_result_read"
     );
   }
@@ -7507,6 +7517,7 @@ ${transcript}
     );
     registry.setWorkspacePathAliasPolicy(this.getEffectiveWorkspacePathAliasPolicy());
     registry.setBotWorksOnSource(() => this.resolveBotWorksOn());
+    registry.setMentionedSessionSource(() => this.mentionedSessionIds);
     registry.setWebSearchDomainPolicy({
       allowedDomains: this.webSearchAllowedDomains,
       blockedDomains: this.webSearchBlockedDomains,
@@ -11952,7 +11963,8 @@ ${transcript}
     if (
       toolName === "request_user_input" ||
       toolName === "request_takeover" ||
-      toolName === "connect_integration"
+      toolName === "connect_integration" ||
+      toolName === "request_protected_credential"
     ) {
       // Structured user input waits on a real human response and can legitimately
       // exceed a single step window. Avoid timing this out at the step deadline.
@@ -12890,6 +12902,7 @@ ${transcript}
       canonical === "task_events" ||
       canonical === "task_history" ||
       canonical === "task_get" ||
+      canonical === "session_read" ||
       canonical === "tool_result_read" ||
       canonical === "scratchpad_write"
     );
@@ -19227,6 +19240,7 @@ ${transcript}
     this.userAuthoredTaskText = isTaskPromptFromUser(this.task)
       ? userTypedWords(this.getContractPrompt()).trim()
       : "";
+    for (const id of sessionIdsInText(this.userAuthoredTaskText)) this.mentionedSessionIds.add(id);
   }
 
   /**
@@ -21214,6 +21228,10 @@ ${transcript}
       base.add("channel_list_chats");
       base.add("channel_history");
     }
+    // Secrets for API calls, for a task that calls an API or needs a key or token.
+    if (hasCredentialIntent(stepText || "")) base.add(CREDENTIAL_REQUEST_TOOL);
+    // An earlier session the user mentioned (the tool itself checks it was the user).
+    if (mentionsSession(stepText || "")) base.add("session_read");
     // Saved meeting transcripts, for a task about meetings (such as "Write notes").
     if (hasMeetingArtifactIntent(stepText || "")) {
       for (const toolName of MEETING_ARTIFACT_TOOLS) base.add(toolName);
@@ -42997,6 +43015,7 @@ Return ONLY a JSON object:
       opts?.messageContext?.typedText ?? message,
       opts?.messageContext,
     );
+    for (const id of sessionIdsInText(this.lastUserTypedText)) this.mentionedSessionIds.add(id);
     // Resuming a paused plan continues the same turn, so per-turn budgets such
     // as "use write_file exactly once" must survive the user's reply.
     if (!recoveredFromTurnLimit && !shouldResumeAfterFollowup) {

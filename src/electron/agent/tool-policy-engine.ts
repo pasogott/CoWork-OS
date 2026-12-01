@@ -15,6 +15,8 @@ import {
 } from "../../shared/human-input-policy";
 import { isCanonicalWriteToolName, isMemoryWriteToolName } from "./tool-semantics";
 import { MEETING_ARTIFACT_TOOLS, hasMeetingArtifactIntent } from "./meeting-tool-intent";
+import { CREDENTIAL_REQUEST_TOOL, hasCredentialIntent } from "./credential-tool-intent";
+import { mentionsSession } from "./tools/session-read";
 
 export type ToolLane =
   | "core"
@@ -542,6 +544,21 @@ export function evaluateToolAvailability(
       hasNativeDesktopGuiIntent(taskText)
       ? { decision: "allow", metadata }
       : { decision: "defer", reason: "computer_intent_missing", metadata };
+  }
+
+  // An earlier session: offered when the task text links one (cowork://tasks/<id>). The tool
+  // opens only sessions the user mentioned in their own words.
+  if (normalizedToolName === "session_read") {
+    return mentionsSession(taskText)
+      ? { decision: "allow", metadata }
+      : { decision: "defer", reason: "session_mention_missing", metadata };
+  }
+
+  // Secrets: offered when the task calls an API or needs a key or token.
+  if (normalizedToolName === CREDENTIAL_REQUEST_TOOL) {
+    return hasCredentialIntent(taskText)
+      ? { decision: "allow", metadata }
+      : { decision: "defer", reason: "credential_intent_missing", metadata };
   }
 
   // Saved meeting transcripts: offered when the task is about meetings or names the tools.

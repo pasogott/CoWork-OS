@@ -37,6 +37,7 @@ import {
   EXTERNAL_RUNTIME_AGENTS,
   normalizeExternalRuntimeAgent,
   type ExternalRuntimeAgent,
+  type ProtectedCredentialSummary,
 } from "../../../shared/types";
 import * as fs from "fs";
 import * as fsPromises from "fs/promises";
@@ -76,7 +77,10 @@ import { FileTools } from "./file-tools";
 import { SkillTools } from "./skill-tools";
 import { SearchTools } from "./search-tools";
 import { WebFetchTools } from "./web-fetch-tools";
-import { ProtectedCredentialService } from "../../security/protected-credential-service";
+import {
+  ProtectedCredentialService,
+  normalizeCredentialHosts,
+} from "../../security/protected-credential-service";
 import { GlobTools } from "./glob-tools";
 import { GrepTools } from "./grep-tools";
 import { EditTools } from "./edit-tools";
@@ -214,6 +218,7 @@ import { AndroidPhoneTools, ANDROID_PHONE_TOOLS } from "./android-phone-tools";
 import { BatchImageTools } from "./batch-image-tools";
 import { ScratchpadTools } from "./scratchpad-tools";
 import { SpillTools } from "./spill-tools";
+import { readMentionedSession } from "./session-read";
 import { getTaskForRecall, withTaskGetHints } from "./task-get";
 import { TERMINAL_TAB_TOOL_NAMES, TerminalTabTools } from "./terminal-tab-tools";
 import { ComputerHandoffTools } from "./computer-handoff-tools";
@@ -752,6 +757,9 @@ function readToolAttempt(
     ? { idempotencyKey: value.idempotencyKey, attemptId: value.attemptId }
     : undefined;
 }
+
+/** "Add a secret" cards one task may show; more is an agent that keeps asking. */
+const MAX_CREDENTIAL_CARDS_PER_TASK = 3;
 
 export class ToolRegistry {
   private static mermaidValidationInitialized = false;
@@ -1565,6 +1573,13 @@ export class ToolRegistry {
 
   private botWorksOnSource: (() => BotWorksOn | undefined) | null = null;
 
+  /** Sessions the user mentioned in their own words in this task; session_read reads only these. */
+  private mentionedSessionSource?: () => ReadonlySet<string>;
+
+  setMentionedSessionSource(source: () => ReadonlySet<string>): void {
+    this.mentionedSessionSource = source;
+  }
+
   setBotWorksOnSource(source: (() => BotWorksOn | undefined) | null): void {
     this.botWorksOnSource = source;
     this.invalidateToolCaches();
@@ -2107,6 +2122,7 @@ export class ToolRegistry {
           "task_list_list",
           "task_history",
           "task_get",
+          "session_read",
           "tool_result_read",
           "set_personality",
           "set_persona",
@@ -2524,7 +2540,8 @@ export class ToolRegistry {
     }
     if (getConfiguredMcpToolPolicy(canonicalToolName)) return "external_service";
     if (canonicalToolName === "Skill") return null;
-    if (canonicalToolName === "request_protected_credential") return "protected_credential";
+    // Asking for a secret only shows the person a card (their consent); using one asks below.
+    if (canonicalToolName === "request_protected_credential") return null;
     if (
       (canonicalToolName === "web_fetch" || canonicalToolName === "http_request") &&
       typeof input?.credentialId === "string" &&
@@ -3529,23 +3546,7 @@ export class ToolRegistry {
     );
     register(
       "request_protected_credential",
-      async ({ request }) => {
-        if (!this.protectedCredentialService) {
-          throw new Error("Protected credential support is unavailable in this runtime.");
-        }
-        const input = request.input || {};
-        const destinationAllowlist = Array.isArray(input.destinationAllowlist)
-          ? input.destinationAllowlist.filter(
-              (value: unknown): value is string => typeof value === "string",
-            )
-          : [];
-        return this.protectedCredentialService.createRequest({
-          taskId: this.taskId,
-          name: typeof input.name === "string" ? input.name : "",
-          destinationAllowlist,
-          ...(typeof input.expiresAt === "number" ? { expiresAt: input.expiresAt } : {}),
-        });
-      },
+      async ({ request }) => this.requestProtectedCredential(request.input, request.runtime),
       exclusiveSchedulerSpec,
     );
     register(
@@ -4307,6 +4308,7 @@ export class ToolRegistry {
       this.watchdogTools.watchdogStatus(request.input),
     );
     register("task_get", async ({ request }) => this.taskGet(request.input));
+    register("session_read", async ({ request }) => this.sessionRead(request.input));
     register("request_user_input", async ({ request }) => this.requestUserInput(request.input));
     register(
       "application_operation",
@@ -4859,6 +4861,29 @@ export class ToolRegistry {
    * Recall one task by ID with its linked task IDs inlined (parent, children, branch,
    * origin, related). Privacy-sensitive like task_history; blocked in shared gateway contexts.
    */
+  /** An earlier session the user mentioned in this task; see session-read.ts. */
+  private async sessionRead(input: {
+    sessionId?: unknown;
+    offset?: unknown;
+  }): Promise<Record<string, unknown>> {
+    // A bot works in its own space: it never reads the owner's other sessions, even linked.
+    const current = await this.daemon.getTaskById(this.taskId);
+    if (
+      current?.assignedAgentRoleId ||
+      current?.agentConfig?.botConversation === true ||
+      current?.agentConfig?.botContained === true
+    ) {
+      throw new Error("Sessions can't be read from a bot's session.");
+    }
+    return readMentionedSession(input, {
+      mentionedSessionIds: () => this.mentionedSessionSource?.() ?? new Set<string>(),
+      currentTaskId: this.taskId,
+      getTask: (id) => this.daemon.getTaskById(id),
+      getTaskEvents: (id, options) => this.daemon.getTaskEvents(id, options),
+      getWorkspaceName: (workspaceId) => this.daemon.getWorkspaceById(workspaceId)?.name,
+    });
+  }
+
   private async taskGet(input: { taskId?: string; task_id?: string; id?: string }): Promise<Any> {
     return getTaskForRecall(input?.taskId ?? input?.task_id ?? input?.id, {
       getTask: (id) => this.daemon.getTaskById(id),
@@ -6232,6 +6257,7 @@ ${skillDescriptions}`;
     if (name === "task_get") {
       return this.taskGet(input);
     }
+    if (name === "session_read") return this.sessionRead(input);
     if (name === "request_user_input") {
       return await this.requestUserInput(input);
     }
@@ -6834,6 +6860,105 @@ ${skillDescriptions}`;
   }
   private get signInFailedServerIds(): Set<string> {
     return (this.signInFailedIds ??= new Set());
+  }
+
+  /** Secrets the person declined in this task (by hosts), so the card isn't shown again. */
+  private declinedCredentialHosts?: Set<string>;
+  /** Hosts no card could be shown for in this task: they aren't asked again. */
+  private unaskableCredentialHosts?: Set<string>;
+  /** Cards shown in this task; a task can't keep asking. */
+  private credentialCardsShown?: number;
+
+  /**
+   * request_protected_credential: a saved secret for these hosts is returned at once (its id,
+   * never its value). Otherwise the "add a secret" card asks the person, and the tool waits.
+   */
+  private async requestProtectedCredential(
+    input: Record<string, unknown> | undefined,
+    runtime?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const service = this.protectedCredentialService;
+    if (!service) throw new Error("Protected credential support is unavailable in this runtime.");
+    const name = typeof input?.name === "string" ? input.name.trim() : "";
+    const destinations = Array.isArray(input?.destinationAllowlist)
+      ? input.destinationAllowlist.filter((value): value is string => typeof value === "string")
+      : [];
+    const describe = (list: ProtectedCredentialSummary[]) =>
+      list.map((credential) => ({
+        credentialId: credential.id,
+        name: credential.name,
+        destinations: credential.destinationAllowlist,
+      }));
+    const howToUse =
+      "Pass credentialId to http_request or web_fetch; it is sent only to its destinations, and its value is never shown to you.";
+
+    const saved = service.findCredentialsFor(destinations, name);
+    if (saved.length > 0) {
+      return { status: "available", credentials: describe(saved), note: howToUse };
+    }
+    // The same hosts however they were written, so the card can't be raised again by
+    // spelling them differently.
+    const hostsKey = normalizeCredentialHosts(destinations).join(",");
+    const declined = (this.declinedCredentialHosts ??= new Set());
+    const unaskable = (this.unaskableCredentialHosts ??= new Set());
+    if (declined.has(hostsKey)) {
+      return {
+        status: "declined",
+        note: "The user already chose not to add this secret in this task. Go on without it.",
+      };
+    }
+    const signal = runtime?.signal instanceof AbortSignal ? runtime.signal : undefined;
+    if (
+      typeof this.daemon.requestProtectedCredentialCard !== "function" ||
+      unaskable.has(hostsKey)
+    ) {
+      return this.credentialUnavailable(destinations);
+    }
+    if ((this.credentialCardsShown ?? 0) >= MAX_CREDENTIAL_CARDS_PER_TASK) {
+      return {
+        status: "unavailable",
+        note: "This task has already asked for several secrets. Tell the user what you need; they can add it in Settings > Secrets.",
+      };
+    }
+    // The card waits up to a day; the request it fulfils lasts as long.
+    const pending = service.createRequest({
+      taskId: this.taskId,
+      name,
+      destinationAllowlist: destinations,
+      expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+    });
+    this.credentialCardsShown = (this.credentialCardsShown ?? 0) + 1;
+    const outcome = await this.daemon.requestProtectedCredentialCard(
+      this.taskId,
+      { requestId: pending.id, name: pending.name, destinations: pending.destinationAllowlist },
+      signal,
+    );
+    const after = service.getRequestSummary(pending.id);
+    if (outcome === "saved" && after?.status === "fulfilled" && after.credentialId) {
+      const credential = service
+        .listCredentials()
+        .filter((item) => item.id === after.credentialId && !item.revokedAt);
+      return { status: "saved", credentials: describe(credential), note: howToUse };
+    }
+    service.denyRequest(pending.id);
+    if (outcome === "unavailable") {
+      this.credentialCardsShown = Math.max(0, (this.credentialCardsShown ?? 1) - 1);
+      unaskable.add(hostsKey);
+      return this.credentialUnavailable(destinations);
+    }
+    // A call that ended (stopped, timed out) is not the person's answer.
+    if (!signal?.aborted) declined.add(hostsKey);
+    return {
+      status: "declined",
+      note: "The user chose not to add this secret. Go on without it, or ask how they'd like to proceed.",
+    };
+  }
+
+  private credentialUnavailable(destinations: string[]): Record<string, unknown> {
+    return {
+      status: "unavailable",
+      note: `No one can be asked for a secret here. The user can add one for ${destinations.join(", ")} in Settings > Secrets.`,
+    };
   }
 
   /** Shows the connect card for an integration and waits for the outcome. */
@@ -14773,7 +14898,7 @@ ${skillDescriptions}`;
     return {
       name: "request_protected_credential",
       description:
-        "Ask the operator to enter a credential for one or more explicitly named destination hosts. Returns request metadata only; the secret is stored in the protected local vault and can be referenced by credentialId in web_fetch or http_request.",
+        "Use before calling an API that needs a key or token (an API key, a bearer token, a personal access token). Name the secret and the exact hosts it may be sent to. A secret the user already saved for those hosts comes back at once; otherwise the user is asked to add it, and this waits for their answer. You get a credentialId to pass to http_request or web_fetch, never the secret itself. Never ask the user to paste a secret into the chat.",
       input_schema: {
         type: "object",
         properties: {
@@ -15361,6 +15486,28 @@ ${skillDescriptions}`;
             },
           },
           required: ["taskId"],
+        },
+      },
+      {
+        name: "session_read",
+        description:
+          "Read the conversation of an earlier session the user mentioned in their message (an @-mention, shown as a link to cowork://tasks/<id>). " +
+          "Use it when the user points you to a past session to continue from, compare with, or build on. " +
+          "Returns its title, status and messages, oldest first; pass nextOffset to read further. " +
+          "Only sessions the user mentioned can be read.",
+        input_schema: {
+          type: "object",
+          properties: {
+            sessionId: {
+              type: "string",
+              description: "The id in the cowork://tasks/<id> link.",
+            },
+            offset: {
+              type: "number",
+              description: "Message offset for long sessions, from nextOffset. Default 0.",
+            },
+          },
+          required: ["sessionId"],
         },
       },
       {

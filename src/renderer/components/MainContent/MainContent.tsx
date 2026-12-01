@@ -33,6 +33,7 @@ import {
   SlidersHorizontal,
   Square,
   X,
+  MessageSquare,
 } from "lucide-react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import {
@@ -249,6 +250,8 @@ import { BotGreetingTracker, toBotMessage, type BotMessage } from "../../../shar
 import { isPactAuthorizationInputRequest } from "../../../shared/pact";
 import { isConnectorConnectInputRequest } from "../../../shared/connector-connect";
 import { ConnectorConnectCard } from "./ConnectorConnectCard";
+import { isProtectedCredentialInputRequest } from "../../../shared/protected-credential-card";
+import { ProtectedCredentialCard } from "./ProtectedCredentialCard";
 import { useHomeTodaySignals } from "../../hooks/useHomeTodaySignals";
 import { useTaskDisclosureIntents } from "../../hooks/useTaskDisclosureIntents";
 import type { TaskSurfaceKey } from "../../state/task-view-cache";
@@ -309,9 +312,11 @@ import {
 } from "../LineIcons";
 import {
   PromptComposerInput,
+  sessionMentionMarkdown,
   type IntegrationMentionSpan,
   type PromptComposerInputHandle,
 } from "../PromptComposerInput";
+import { sessionMentionCandidates, sessionMentionWhen } from "../../utils/session-mentions";
 import { SubAgentsStripButton, TaskStatusStrip } from "../TaskStatusStrip";
 import { ThemeIcon } from "../ThemeIcon";
 import { BotMascot } from "../bot-mascot/BotMascot";
@@ -515,7 +520,7 @@ const TaskConversationFlow = preloadableLazy(() =>
 );
 
 type MentionOption = {
-  type: "agent" | "everyone" | "integration";
+  type: "agent" | "everyone" | "integration" | "session";
   id: string;
   label: string;
   description?: string;
@@ -1166,6 +1171,8 @@ function MainContentComponent({
     [],
   );
   const [mentionQuery, setMentionQuery] = useState("");
+  // Your sessions, for @-mentioning one; read when the @ menu opens.
+  const [mentionTasks, setMentionTasks] = useState<Task[]>([]);
   const [mentionTarget, setMentionTarget] = useState<{ start: number; end: number } | null>(null);
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionSelectedIndex, setMentionSelectedIndex] = useState(0);
@@ -5758,6 +5765,18 @@ function MainContentComponent({
       });
     });
 
+    // Sessions come last, so the order of options matches the sections shown.
+    const sessionOptions: MentionOption[] = sessionMentionCandidates(mentionTasks, {
+      currentTaskId: task?.id,
+      query: mentionQuery,
+      limit: query ? 6 : 4,
+    }).map((session) => ({
+      type: "session",
+      id: session.id,
+      label: session.title,
+      description: sessionMentionWhen(session.updatedAt),
+    }));
+
     integrationMentionOptions
       .filter((option) => {
         if (!query) return true;
@@ -5778,6 +5797,7 @@ function MainContentComponent({
         });
       });
 
+    options.push(...sessionOptions);
     return options;
   }, [
     mentionOpen,
@@ -5786,7 +5806,23 @@ function MainContentComponent({
     normalizedRoleIndex,
     integrationMentionOptions,
     normalizedIntegrationMentionIndex,
+    mentionTasks,
+    task?.id,
   ]);
+
+  useEffect(() => {
+    if (!mentionOpen || !hasHostMethod("listTasks")) return;
+    let cancelled = false;
+    void window.electronAPI
+      .listTasks({ limit: 150, prioritizeSidebar: true })
+      .then((tasks: unknown) => {
+        if (!cancelled && Array.isArray(tasks)) setMentionTasks(tasks as Task[]);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [mentionOpen]);
 
   useEffect(() => {
     if (mentionSelectedIndex >= mentionOptions.length) {
@@ -6072,7 +6108,13 @@ function MainContentComponent({
 
   const handleMentionSelect = (option: MentionOption) => {
     if (!mentionTarget) return;
-    const insertText = option.type === "everyone" ? "@everybody" : `@${option.label}`;
+    const insertText =
+      option.type === "everyone"
+        ? "@everybody"
+        : option.type === "session"
+          ? // An earlier session: a link the agent can read it from (session_read).
+            sessionMentionMarkdown(option.label, option.id)
+          : `@${option.label}`;
     const before = inputValue.slice(0, mentionTarget.start);
     const after = inputValue.slice(mentionTarget.end);
     const needsSpace = after.length === 0 ? true : !after.startsWith(" ");
@@ -6173,6 +6215,7 @@ function MainContentComponent({
       (option) => option.type === "agent" || option.type === "everyone",
     );
     const integrationOptions = mentionOptions.filter((option) => option.type === "integration");
+    const sessionOptions = mentionOptions.filter((option) => option.type === "session");
     let optionIndex = 0;
     const renderOption = (option: MentionOption) => {
       const index = optionIndex++;
@@ -6190,7 +6233,11 @@ function MainContentComponent({
           }}
           onMouseEnter={() => setMentionSelectedIndex(index)}
         >
-          {isIntegration ? (
+          {option.type === "session" ? (
+            <span className="mention-autocomplete-icon mention-autocomplete-session-icon">
+              <MessageSquare size={14} aria-hidden="true" />
+            </span>
+          ) : isIntegration ? (
             <IntegrationMentionIcon
               iconKey={option.integration?.iconKey}
               label={option.label}
@@ -6230,6 +6277,14 @@ function MainContentComponent({
             <div className="mention-autocomplete-section-label">Integrations</div>
             <div className="mention-autocomplete-section-list">
               {integrationOptions.map(renderOption)}
+            </div>
+          </div>
+        )}
+        {sessionOptions.length > 0 && (
+          <div className="mention-autocomplete-section">
+            <div className="mention-autocomplete-section-label">Sessions</div>
+            <div className="mention-autocomplete-section-list">
+              {sessionOptions.map(renderOption)}
             </div>
           </div>
         )}
@@ -10069,7 +10124,13 @@ function MainContentComponent({
             inputRequest &&
             onSubmitInputRequest &&
             onDismissInputRequest &&
-            (isConnectorConnectInputRequest(inputRequest) ? (
+            (isProtectedCredentialInputRequest(inputRequest) ? (
+              // A secret the task needs: saving it to the vault answers the card.
+              <ProtectedCredentialCard
+                request={inputRequest}
+                onDecline={() => onDismissInputRequest(inputRequest.id)}
+              />
+            ) : isConnectorConnectInputRequest(inputRequest) ? (
               // An integration sign-in: the integration connecting answers it, so the card only
               // starts the sign-in, opens Settings or declines.
               <ConnectorConnectCard
