@@ -2326,6 +2326,22 @@ contextBridge.exposeInMainWorld("electronAPI", {
     limit?: number;
     force?: boolean;
   }) => ipcRenderer.invoke(IPC_CHANNELS.YOUTUBE_ASK_VIDEO, data),
+  getTurnFileDiff: (taskId: string, turnKey: string, path: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.TURN_CHANGES_FILE_DIFF, { taskId, turnKey, path }) as Promise<
+      import("../shared/turn-changes").TurnFileDiff | null
+    >,
+  revertTurnFile: (
+    taskId: string,
+    turnKey: string,
+    path: string,
+    hunk?: { index: number; key: string },
+  ) =>
+    ipcRenderer.invoke(IPC_CHANNELS.TURN_CHANGES_REVERT_FILE, {
+      taskId,
+      turnKey,
+      path,
+      ...(hunk ? { hunk } : {}),
+    }) as Promise<import("../shared/turn-changes").TurnFileRevertResult>,
   getLlmWikiVaultSummary: (data: { workspacePath: string; vaultPath?: string }) =>
     ipcRenderer.invoke(
       IPC_CHANNELS.LLM_WIKI_GET_VAULT_SUMMARY,
@@ -2880,6 +2896,38 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke(IPC_CHANNELS.TASK_LEARNING_PROGRESS, taskId) as Promise<
       TaskLearningProgress[]
     >,
+  getSessionCleanupSettings: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.SESSION_CLEANUP_SETTINGS_GET) as Promise<
+      import("../shared/session-cleanup").SessionCleanupSettings
+    >,
+  saveSessionCleanupSettings: (
+    settings: import("../shared/session-cleanup").SessionCleanupSettings,
+  ) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SESSION_CLEANUP_SETTINGS_SAVE, settings) as Promise<
+      import("../shared/session-cleanup").SessionCleanupSettings
+    >,
+  runSessionCleanup: (request: {
+    archiveAfterDays: number;
+    deleteArchivedAfterDays: number;
+    dryRun: boolean;
+  }) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SESSION_CLEANUP_RUN, request) as Promise<
+      import("../shared/session-cleanup").SessionCleanupResult
+    >,
+  listBrowserTabs: (taskId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.BROWSER_WORKBENCH_TABS_LIST, { taskId }) as Promise<
+      Array<{ tabId: string; title: string; url: string; active: boolean }>
+    >,
+  getLifecycleHooks: (workspaceId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIFECYCLE_HOOKS_STATUS, workspaceId) as Promise<
+      import("../shared/lifecycle-hooks").LifecycleHooksStatus
+    >,
+  setLifecycleHookApproval: (workspaceId: string, fingerprint: string, approved: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIFECYCLE_HOOKS_SET_APPROVAL, {
+      workspaceId,
+      fingerprint,
+      approved,
+    }) as Promise<import("../shared/lifecycle-hooks").LifecycleHooksStatus>,
   getTaskPullRequests: (taskId: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.TASK_PULL_REQUESTS, taskId) as Promise<
       import("../shared/pull-request-follow-up").PullRequestRef[]
@@ -2925,6 +2973,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
       accessProfileId?: AccessProfileId;
       integrationMentions?: IntegrationMentionSelection[];
       surfaceOrigin?: MessageSurfaceOrigin;
+      retryOfEventId?: string;
     },
   ) => {
     const validatedImages = validateSendMessageAttachments(images);
@@ -2946,6 +2995,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
         ? { integrationMentions: options.integrationMentions ?? [] }
         : {}),
       ...(options?.surfaceOrigin ? { surfaceOrigin: options.surfaceOrigin } : {}),
+      ...(options?.retryOfEventId ? { retryOfEventId: options.retryOfEventId } : {}),
     });
   },
 
@@ -6018,6 +6068,19 @@ export interface ElectronAPI {
   listTurnChanges: (taskId: string) => Promise<TurnChangeSet[]>;
   /** Put back the files one turn changed, as they were before it. */
   undoTurnChanges: (taskId: string, turnKey: string) => Promise<TurnChangesUndoResult>;
+  /** One file's versions before and after a turn, for reviewing it. */
+  getTurnFileDiff: (
+    taskId: string,
+    turnKey: string,
+    path: string,
+  ) => Promise<import("../shared/turn-changes").TurnFileDiff | null>;
+  /** Put back one file a turn changed, or one change in it. */
+  revertTurnFile: (
+    taskId: string,
+    turnKey: string,
+    path: string,
+    hunk?: { index: number; key: string },
+  ) => Promise<import("../shared/turn-changes").TurnFileRevertResult>;
   onBrowserWorkbenchOpenRequest: (
     callback: (request: BrowserWorkbenchOpenRequest) => void,
   ) => () => void;
@@ -6470,6 +6533,33 @@ export interface ElectronAPI {
   getTaskTimelinePage: (request: TaskTimelinePageRequest) => Promise<TaskTimelinePageResult>;
   getTaskEventDetail: (request: TaskEventDetailRequest) => Promise<TaskEventDetailResult>;
   getTaskLearningProgress: (taskId: string) => Promise<TaskLearningProgress[]>;
+  /** Settings > Storage: automatic archiving and deleting old archived sessions. */
+  getSessionCleanupSettings: () => Promise<
+    import("../shared/session-cleanup").SessionCleanupSettings
+  >;
+  saveSessionCleanupSettings: (
+    settings: import("../shared/session-cleanup").SessionCleanupSettings,
+  ) => Promise<import("../shared/session-cleanup").SessionCleanupSettings>;
+  /** Preview (dryRun) or run session cleanup now with these day counts. */
+  runSessionCleanup: (request: {
+    archiveAfterDays: number;
+    deleteArchivedAfterDays: number;
+    dryRun: boolean;
+  }) => Promise<import("../shared/session-cleanup").SessionCleanupResult>;
+  /** The session's open web pages in the in-app browser (title and address). */
+  listBrowserTabs: (
+    taskId: string,
+  ) => Promise<Array<{ tabId: string; title: string; url: string; active: boolean }>>;
+  /** The workspace's lifecycle hooks file, each hook with whether it's approved. */
+  getLifecycleHooks: (
+    workspaceId: string,
+  ) => Promise<import("../shared/lifecycle-hooks").LifecycleHooksStatus>;
+  /** Approve or revoke one lifecycle hook by its content fingerprint. */
+  setLifecycleHookApproval: (
+    workspaceId: string,
+    fingerprint: string,
+    approved: boolean,
+  ) => Promise<import("../shared/lifecycle-hooks").LifecycleHooksStatus>;
   /** Pull requests this session opened (from its own tool results). */
   getTaskPullRequests: (
     taskId: string,
@@ -6502,6 +6592,8 @@ export interface ElectronAPI {
       accessProfileId?: AccessProfileId;
       integrationMentions?: IntegrationMentionSelection[];
       surfaceOrigin?: MessageSurfaceOrigin;
+      /** This message asks to redo that reply: shown as a new version of it. */
+      retryOfEventId?: string;
     },
   ) => Promise<{
     queued: boolean;
