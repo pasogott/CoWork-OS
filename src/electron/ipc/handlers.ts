@@ -161,6 +161,12 @@ import { MailboxService } from "../mailbox/MailboxService";
 import { AgentMailAdminService } from "../agentmail/AgentMailAdminService";
 import { AgentMailRealtimeService } from "../agentmail/AgentMailRealtimeService";
 import { createMailboxStatementPort } from "../mailbox/mailbox-statement-port";
+import {
+  createMailboxThreadTask,
+  findMailboxThreadTask,
+  type MailboxThreadTaskDeps,
+} from "../mailbox/mailbox-thread-task";
+import { taskAgentConfigForCreation } from "../../shared/security/task-entrypoint";
 import { ManagedSessionService } from "../managed/ManagedSessionService";
 import {
   ManagedSessionRequirementCorrectionRequestSchema,
@@ -651,6 +657,10 @@ import { setupAttentionHandlers } from "./attention-handlers";
 import { createAgentRoleAssignmentHandler } from "./agent-role-assignment-handlers";
 import { setupCalendarHandlers } from "./calendar-handlers";
 import { setupMailReplyDraftHandlers } from "./mail-reply-draft-handlers";
+import { setupTodayPrepHandlers } from "./today-prep-handlers";
+import { TodayPrepService, type TodayPrepStoredState } from "../today/TodayPrepService";
+import type { TodayPrepState } from "../../shared/today-prep";
+import { getReadOnlyExecutionToolRestrictions } from "../agent/runtime/worker-role-registry";
 import {
   MailReplyDraftsService,
   type MailReplyDraftsState,
@@ -1303,6 +1313,7 @@ rateLimiter.configure(IPC_CHANNELS.SUGGESTIONS_REFRESH_FOR_WORKSPACES, RATE_LIMI
 rateLimiter.configure(IPC_CHANNELS.SUGGESTIONS_DISMISS, RATE_LIMIT_CONFIGS.limited);
 rateLimiter.configure(IPC_CHANNELS.SUGGESTIONS_SNOOZE, RATE_LIMIT_CONFIGS.limited);
 rateLimiter.configure(IPC_CHANNELS.SUGGESTIONS_EDIT, RATE_LIMIT_CONFIGS.limited);
+rateLimiter.configure(IPC_CHANNELS.SUGGESTIONS_RATE, RATE_LIMIT_CONFIGS.limited);
 rateLimiter.configure(IPC_CHANNELS.SUGGESTIONS_ACT, RATE_LIMIT_CONFIGS.limited);
 rateLimiter.configure(IPC_CHANNELS.SUGGESTIONS_ADD_COMMITMENT, RATE_LIMIT_CONFIGS.limited);
 rateLimiter.configure(IPC_CHANNELS.LLM_SAVE_SETTINGS, RATE_LIMIT_CONFIGS.limited);
@@ -1395,6 +1406,33 @@ function assertTrustedMailboxSender(event: Any): void {
   if (!senderWindow || !mainWindow || senderWindow !== mainWindow) {
     throw new Error("Mailbox access is restricted to the main app window");
   }
+}
+
+/** A mailbox id from the renderer: a non-empty string of at most 200 characters. */
+function readMailboxIpcId(value: unknown, label: string): string;
+function readMailboxIpcId(
+  value: unknown,
+  label: string,
+  options: { optional: true },
+): string | undefined;
+function readMailboxIpcId(
+  value: unknown,
+  label: string,
+  options?: { optional?: boolean },
+): string | undefined {
+  if (value === undefined || value === null) {
+    if (options?.optional) return undefined;
+    throw new Error(`Missing mailbox ${label} id`);
+  }
+  if (
+    typeof value !== "string" ||
+    !value.trim() ||
+    value.length > 200 ||
+    /[\u0000-\u001f\u007f]/.test(value)
+  ) {
+    throw new Error(`Invalid mailbox ${label} id`);
+  }
+  return value;
 }
 
 function looksLikeCodeMultitaskRequest(text: string): boolean {
@@ -2157,6 +2195,8 @@ export async function setupIpcHandlers(
     createChildTask: (params) => agentDaemon.createChildTask(params as Any),
     cancelTask: (taskId: string) => agentDaemon.cancelTask(taskId),
     wrapUpTask: (taskId: string) => agentDaemon.wrapUpTask(taskId),
+    carryUntrustedSources: (fromTaskId, toTaskId) =>
+      agentDaemon.carryUntrustedSources(fromTaskId, toTaskId),
     createOrchestrationGraphRun: (params) => agentDaemon.createOrchestrationGraphRun(params as Any),
     appendOrchestrationGraphNodes: (params) =>
       agentDaemon.appendOrchestrationGraphNodes(params as Any),
@@ -4000,7 +4040,40 @@ export async function setupIpcHandlers(
       sortBy:
         data?.sortBy === "recent" ? "recent" : data?.sortBy === "priority" ? "priority" : undefined,
       limit: typeof data?.limit === "number" ? data.limit : undefined,
+      triageTab:
+        data?.triageTab === "primary" ||
+        data?.triageTab === "later" ||
+        data?.triageTab === "archived"
+          ? data.triageTab
+          : undefined,
     });
+  });
+
+  ipcMain.handle(IPC_CHANNELS.MAILBOX_TRIAGE_COUNTS, async (event, data?: Any) => {
+    assertTrustedMailboxSender(event);
+    const accountId = readMailboxIpcId(data?.accountId, "account", { optional: true });
+    return mailboxService.getTriageCounts({ accountId });
+  });
+
+  const mailboxThreadTaskDeps: MailboxThreadTaskDeps = {
+    mailbox: mailboxService,
+    getTask: async (taskId) => (await agentDaemon.getTaskById(taskId)) || null,
+    createTask: (params) => agentDaemon.createTask(params),
+    agentConfig: () =>
+      taskAgentConfigForCreation(undefined, PermissionSettingsManager.loadSettings()),
+  };
+
+  ipcMain.handle(IPC_CHANNELS.MAILBOX_THREAD_TASK_GET, async (event, data?: Any) => {
+    assertTrustedMailboxSender(event);
+    const threadId = readMailboxIpcId(data?.threadId, "thread");
+    return findMailboxThreadTask(mailboxThreadTaskDeps, threadId);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.MAILBOX_THREAD_TASK_CREATE, async (event, data?: Any) => {
+    assertTrustedMailboxSender(event);
+    // Only the thread id crosses IPC: the prompt is built in main from the mailbox database.
+    const threadId = readMailboxIpcId(data?.threadId, "thread");
+    return createMailboxThreadTask(mailboxThreadTaskDeps, threadId);
   });
 
   ipcMain.handle(IPC_CHANNELS.MAILBOX_GET_THREAD, async (event, threadId: string) => {
@@ -6056,6 +6129,7 @@ export async function setupIpcHandlers(
     // Delete from database. An explicit user delete also removes the memory derived from
     // the task (archive memories, KG facts, Playbook evidence) in the same transaction.
     await taskRepo.delete(id, { purgeDerivedMemory: true });
+    agentDaemon.forgetUnsavedUntrustedSources(id);
     agentDaemon.releaseCapturedQueuedAttachmentRefs(id, queuedAttachmentRefs);
     // Its record of file changes for Undo (the kept copies expire on their own).
     await agentDaemon
@@ -11272,6 +11346,28 @@ export async function setupIpcHandlers(
     },
   );
 
+  // Thumbs on a Today suggestion card; null takes the rating back.
+  ipcMain.handle(
+    IPC_CHANNELS.SUGGESTIONS_RATE,
+    async (_, workspaceId: string, suggestionId: string, rating: unknown) => {
+      checkRateLimit(IPC_CHANNELS.SUGGESTIONS_RATE);
+      const validatedWorkspaceId = validateInput(WorkspaceIdSchema, workspaceId, "workspace ID");
+      const validatedSuggestionId = validateInput(UUIDSchema, suggestionId, "suggestion ID");
+      const validatedRating = validateInput(
+        z.enum(["up", "down"]).nullable(),
+        rating,
+        "suggestion rating",
+      );
+      const { ProactiveSuggestionsService } = await import("../agent/ProactiveSuggestionsService");
+      const success = await ProactiveSuggestionsService.rate(
+        validatedWorkspaceId,
+        validatedSuggestionId,
+        validatedRating,
+      );
+      return { success };
+    },
+  );
+
   ipcMain.handle(
     IPC_CHANNELS.SUGGESTIONS_ACT,
     async (_, workspaceId: string, suggestionId: string) => {
@@ -11688,6 +11784,67 @@ export async function setupIpcHandlers(
       SecureSettingsRepository.getInstance().save("calendar-proposals", state),
   });
 
+  // Morning prep on Today (opt-in): a few suggestions run as read-only background tasks at
+  // the time the user picks, so their cards can open a finished result.
+  const todayPrep = new TodayPrepService({
+    loadState: () =>
+      SecureSettingsRepository.isInitialized()
+        ? SecureSettingsRepository.getInstance().load<TodayPrepStoredState>("today-prep")
+        : undefined,
+    updateState: (mutate) => {
+      if (!SecureSettingsRepository.isInitialized()) return false;
+      SecureSettingsRepository.getInstance().update<TodayPrepStoredState>("today-prep", (current) =>
+        mutate(current ?? { settings: { enabled: false, time: "07:00" }, prepared: [] }),
+      );
+      return true;
+    },
+    listCandidates: async () => {
+      const { ProactiveSuggestionsService } = await import("../agent/ProactiveSuggestionsService");
+      return listSuggestionsAcross(await workspaceRepo.findAll(), (id, opts, ids) =>
+        ProactiveSuggestionsService.listActive(id, opts, ids),
+      );
+    },
+    // Read-only by construction: the access resolver turns readOnlyExecution into a
+    // read-only profile (no writes, no shell, no approvals), and the tool denylist is the
+    // one read-only helpers use. It never pauses to ask the user anything.
+    startReadOnlyTask: ({ title, prompt, workspaceId }) =>
+      agentDaemon.createTask({
+        title,
+        prompt,
+        workspaceId,
+        source: "cron",
+        agentConfig: {
+          readOnlyExecution: true,
+          permissionMode: "plan",
+          shellAccess: false,
+          allowUserInput: false,
+          retainMemory: false,
+          toolRestrictions: getReadOnlyExecutionToolRestrictions(),
+        },
+      }),
+    getTaskState: async (taskId): Promise<TodayPrepState | null> => {
+      const task = await taskRepo.findById(taskId);
+      if (!task) return null;
+      if (task.status === "completed") return "ready";
+      if (
+        task.status === "failed" ||
+        task.status === "cancelled" ||
+        task.status === "interrupted"
+      ) {
+        return "failed";
+      }
+      return "running";
+    },
+    isSurfaceOn: () => AppearanceManager.loadSettings().todayFeedEnabled === true,
+    onChanged: () => notifyAttentionChanged(),
+    log: (message, error) => logger.warn(message, error),
+  });
+  if (!shouldDisableBackgroundAutostart()) {
+    const runTodayPrep = () => void todayPrep.runIfDue().catch(() => 0);
+    setTimeout(runTodayPrep, 3 * 60 * 1000).unref?.();
+    setInterval(runTodayPrep, 15 * 60 * 1000).unref?.();
+  }
+
   // Shared "needs you" queue: one snapshot of everything waiting on the user (approvals,
   // agent questions, paused sessions, flow steps, due commitments and suggestions), plus
   // commitments memory recently closed, which can still be undone.
@@ -11724,6 +11881,9 @@ export async function setupIpcHandlers(
       findCalendarHold: () => calendarProposals.suggestedHold(),
       listMailReplyDrafts: () => mailReplyDrafts.list(),
       shouldOfferMailReplyDrafts: () => mailReplyDrafts.shouldOffer(),
+      isCalendarConnected: () => calendarService.isConnected(),
+      isMailChecked: () => mailReplyDrafts.isEnabled(),
+      listPreparedSuggestions: () => todayPrep.list(),
       listMemoryChanges: async () =>
         listMemoryChangesAcross(await workspaceRepo.findAll(), (id, since) =>
           memoryReviewService.recentSince(id, since),
@@ -11758,6 +11918,7 @@ export async function setupIpcHandlers(
     onChanged: attentionSignal.notifyChanged,
     assertTrustedSender: assertTrustedMailboxSender,
   });
+  setupTodayPrepHandlers({ prep: todayPrep, assertTrustedSender: assertTrustedMailboxSender });
 
   // Memory Hub "Review": automatic commitment expiries with undo.
   setupMemoryReviewHandlers({

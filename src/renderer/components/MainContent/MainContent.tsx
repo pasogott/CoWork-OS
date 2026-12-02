@@ -145,6 +145,8 @@ import {
   withoutCoveredAgentLifecycleEvents,
 } from "../../utils/agent-lifecycle-rows";
 import { formatAgentMessageProtocolForDisplay } from "../../utils/agent-message-receipt";
+import { getSessionHeaderStatus } from "../../utils/session-header-status";
+import { SessionHeaderStatus } from "./SessionHeaderStatus";
 import {
   BOT_CONVERSATION_HISTORY_OPEN_EVENT,
   getConversationActionLabels,
@@ -281,6 +283,7 @@ import { EMPTY_HOME_SESSIONS, type HomeSessions } from "../../utils/home-session
 import {
   EMPTY_HOME_TODAY,
   buildHomeToday,
+  homeCheckedLine,
   formatHomeDate,
   homeGreeting,
   homeStatusLine,
@@ -615,6 +618,8 @@ interface MainContentProps {
   sharedTaskEventUi?: SharedTaskEventUiState | null;
   childTasks?: Task[];
   childEvents?: TaskEvent[];
+  /** The shared queue's reason when it lists this session as waiting on you. */
+  attentionLabel?: string;
   onSelectChildTask?: (taskId: string) => void;
   onOpenChildAgentSidebar?: (taskId: string) => void;
   onSelectTask?: (taskId: string | null) => void;
@@ -728,6 +733,8 @@ interface MainContentProps {
   uiDensity?: "focused" | "full" | "power";
   homeResearchVaultEnabled?: boolean;
   homeNextActionsEnabled?: boolean;
+  /** Calm Today preview: checked line, waiting list, start in background, ratings. */
+  todayFeedEnabled?: boolean;
   /** Open a finished turn's single new document, sheet, deck or page in the right panel. */
   autoOpenTurnOutput?: boolean;
   /** What Enter does while the agent works; Cmd/Ctrl+Enter does the other. */
@@ -956,6 +963,7 @@ function MainContentComponent({
   sharedTaskEventUi = null,
   childTasks = [],
   childEvents: rawChildEvents = [],
+  attentionLabel,
   onSelectChildTask,
   onOpenChildAgentSidebar,
   onSelectTask,
@@ -1014,6 +1022,7 @@ function MainContentComponent({
   uiDensity = "focused",
   homeResearchVaultEnabled = false,
   homeNextActionsEnabled = false,
+  todayFeedEnabled = false,
   autoOpenTurnOutput = false,
   runningSendMode = DEFAULT_RUNNING_SEND_MODE,
   windowCaptureRequest = null,
@@ -2721,6 +2730,11 @@ function MainContentComponent({
   // Sub agents live in the right panel, so offer a jump there while it is closed.
   const showSubAgentsStripButton = Boolean(
     onViewSubAgents && !rightPanelOpen && childTasks.length > 0,
+  );
+  const sessionHeaderStatus = useMemo(
+    () =>
+      getSessionHeaderStatus({ task, childTasks, queueLabel: attentionLabel, isBotConversation }),
+    [attentionLabel, childTasks, isBotConversation, task],
   );
   const defaultTranscriptMode = getDefaultTranscriptMode({
     isTaskWorking,
@@ -9133,6 +9147,30 @@ function MainContentComponent({
                     promptInputRef.current?.focus();
                   }}
                   onOpenLink={(url) => void window.electronAPI.openExternal(url).catch(() => {})}
+                  feedEnabled={todayFeedEnabled}
+                  checkedLine={
+                    todayFeedEnabled
+                      ? homeCheckedLine({
+                          checkedSources: homeTodaySignals.checkedSources,
+                          failedSources: homeTodaySignals.failedSources,
+                          checkedAt: homeTodaySignals.checkedAt,
+                        })
+                      : null
+                  }
+                  onStartInBackground={async (title, prompt) => {
+                    if (!onCreateTask) return null;
+                    let createdId: string | null = null;
+                    const created = await onCreateTask(title, prompt, {
+                      ...(newTaskAccessProfileId
+                        ? { accessProfileId: newTaskAccessProfileId }
+                        : {}),
+                      openAfterCreate: false,
+                      onCreated: (taskId) => {
+                        createdId = taskId;
+                      },
+                    });
+                    return created === false ? null : createdId;
+                  }}
                 />
               ) : (
                 renderCalmSuggestionChips()
@@ -9357,6 +9395,10 @@ function MainContentComponent({
                 {headerTitle}
               </div>
             )}
+            <SessionHeaderStatus
+              status={sessionHeaderStatus}
+              onViewSubAgents={remoteSession ? undefined : onViewSubAgents}
+            />
             {task && !isBotConversation && sessionPullRequests.length > 0 && (
               <PullRequestChips taskId={task.id} pullRequests={sessionPullRequests} />
             )}
@@ -11041,6 +11083,7 @@ function areMainContentPropsEqual(prev: MainContentProps, next: MainContentProps
     prev.uiDensity === next.uiDensity &&
     prev.homeResearchVaultEnabled === next.homeResearchVaultEnabled &&
     prev.homeNextActionsEnabled === next.homeNextActionsEnabled &&
+    prev.todayFeedEnabled === next.todayFeedEnabled &&
     prev.autoOpenTurnOutput === next.autoOpenTurnOutput &&
     prev.runningSendMode === next.runningSendMode &&
     prev.windowCaptureRequest === next.windowCaptureRequest &&

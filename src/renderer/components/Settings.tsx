@@ -421,6 +421,8 @@ interface SettingsProps {
   homeNextActionsEnabled: boolean;
   onHomeResearchVaultEnabledChange: (enabled: boolean) => void;
   onHomeNextActionsEnabledChange: (enabled: boolean) => void;
+  todayFeedEnabled: boolean;
+  onTodayFeedEnabledChange: (enabled: boolean) => void;
   costReceiptEnabled: boolean;
   onCostReceiptEnabledChange: (enabled: boolean) => void;
   subAgentStatsEnabled: boolean;
@@ -1172,7 +1174,6 @@ export const sidebarSearchEntries: Partial<Record<SettingsTab, SidebarSearchEntr
         "exa",
         "keenable",
         "duckduckgo",
-        "google search",
       ],
       target: { tab: "aimodels", aiModelsSubTab: "search" },
     },
@@ -1585,6 +1586,8 @@ export function Settings({
   homeNextActionsEnabled,
   onHomeResearchVaultEnabledChange,
   onHomeNextActionsEnabledChange,
+  todayFeedEnabled,
+  onTodayFeedEnabledChange,
   costReceiptEnabled,
   onCostReceiptEnabledChange,
   subAgentStatsEnabled,
@@ -9564,6 +9567,8 @@ export function Settings({
                   homeNextActionsEnabled={homeNextActionsEnabled}
                   onHomeResearchVaultEnabledChange={onHomeResearchVaultEnabledChange}
                   onHomeNextActionsEnabledChange={onHomeNextActionsEnabledChange}
+                  todayFeedEnabled={todayFeedEnabled}
+                  onTodayFeedEnabledChange={onTodayFeedEnabledChange}
                   costReceiptEnabled={costReceiptEnabled}
                   onCostReceiptEnabledChange={onCostReceiptEnabledChange}
                   subAgentStatsEnabled={subAgentStatsEnabled}

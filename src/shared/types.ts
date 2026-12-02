@@ -38,6 +38,13 @@ export const COMMAND_OUTPUT_STYLES = ["terminal", "minimal"] as const;
 export type CommandOutputStyle = (typeof COMMAND_OUTPUT_STYLES)[number];
 
 /**
+ * Where the task panel lives: "docked" takes a column at the right of the workspace,
+ * "floating" opens as a card under its title-bar button and takes no layout width.
+ */
+export const RIGHT_PANEL_MODES = ["docked", "floating"] as const;
+export type RightPanelMode = (typeof RIGHT_PANEL_MODES)[number];
+
+/**
  * What Enter does with a message sent while the agent is working: "steer" gives it to the
  * running loop at its next step, "queue" holds it until the run finishes. Cmd/Ctrl+Enter does
  * the other one.
@@ -59,6 +66,8 @@ export interface AppearanceSettings {
   runningSendMode?: RunningSendMode; // Enter while the agent works: steer now or send after the run (default: steer)
   autoOpenTurnOutput?: boolean; // Open a turn's single new document/sheet/deck/page in the right panel when the turn finishes (default: off)
   subAgentStatsEnabled?: boolean; // Show sub-agent totals in the right panel (default: off)
+  todayFeedEnabled?: boolean; // Calm home Today: what was checked, list of waiting items, start in background, rate suggestions (default: off)
+  rightPanelMode?: RightPanelMode; // Task panel docked as a column or floating under its button (default: docked)
   language?: string; // Persisted language preference (e.g. 'en', 'ja', 'zh')
   disclaimerAccepted?: boolean;
   onboardingCompleted?: boolean;
@@ -2584,6 +2593,17 @@ export interface AgentConfig {
   responsibilityRun?: import("./bot-responsibility").BotResponsibilityRun;
   /** Internal automatic source sample; stripped at task admission. */
   responsibilitySignal?: import("./bot-responsibility").BotResponsibilitySignal;
+  /**
+   * Untrusted content stored with the task: what its own first prompt carries (the email an
+   * Inbox Create task quotes), what the run that created it had read, and what its own runs
+   * have read since (added by the main process at the moment of each read, up to a fixed
+   * number of entries). The executor seeds these into the run's recent sensitive sources
+   * whenever it builds the run, so the taint holds from the first model call, while the
+   * task waits in the queue, and after a restart; tasks derived from this one inherit them.
+   * Only `trustLevel: "untrusted"` entries are honoured, and a stored entry is never removed
+   * by a later write: this field can add taint, never remove or vouch for anything.
+   */
+  initialUntrustedSources?: SensitiveSourceRef[];
   /** Internal durable reservation consumed atomically when this task is stored. */
   backgroundDispatchTicket?: string;
   /** Internal scheduler admission fence; stripped after atomic task creation. */
@@ -8016,6 +8036,8 @@ export interface ProactiveSuggestion {
   actionPrompt?: string;
   sourceTaskId?: string;
   sourceEntity?: string;
+  /** The user's thumbs on it from Today, when there is one. */
+  userRating?: "up" | "down";
   confidence: number;
   suggestionClass?:
     | "focus_support"
@@ -8367,6 +8389,9 @@ export const IPC_CHANNELS = {
   MAILBOX_CLIENT_STATE: "mailbox:clientState",
   MAILBOX_SYNC: "mailbox:sync",
   MAILBOX_LIST_THREADS: "mailbox:listThreads",
+  MAILBOX_TRIAGE_COUNTS: "mailbox:triageCounts",
+  MAILBOX_THREAD_TASK_GET: "mailbox:threadTaskGet",
+  MAILBOX_THREAD_TASK_CREATE: "mailbox:threadTaskCreate",
   MAILBOX_GET_THREAD: "mailbox:getThread",
   MAILBOX_LIST_EVENTS: "mailbox:listEvents",
   MAILBOX_GET_DIGEST: "mailbox:getDigest",
@@ -9345,6 +9370,7 @@ export const IPC_CHANNELS = {
   SUGGESTIONS_DISMISS: "suggestions:dismiss",
   SUGGESTIONS_SNOOZE: "suggestions:snooze",
   SUGGESTIONS_EDIT: "suggestions:edit",
+  SUGGESTIONS_RATE: "suggestions:rate",
   SUGGESTIONS_ACT: "suggestions:act",
   /** Keep a follow-up suggestion as a commitment. */
   SUGGESTIONS_ADD_COMMITMENT: "suggestions:addCommitment",
@@ -9358,6 +9384,9 @@ export const IPC_CHANNELS = {
   MAIL_REPLY_DRAFT_DISCARD: "mailReplyDrafts:discard",
   MAIL_REPLY_DRAFTS_SET_ENABLED: "mailReplyDrafts:setEnabled",
   MAIL_REPLY_DRAFTS_DISMISS_OFFER: "mailReplyDrafts:dismissOffer",
+  // Morning prep on Today (opt-in)
+  TODAY_PREP_GET_SETTINGS: "todayPrep:getSettings",
+  TODAY_PREP_SET_SETTINGS: "todayPrep:setSettings",
 
   // Shared "needs you" queue (shared/attention.ts): the snapshot, and a signal when it changed
   ATTENTION_LIST: "attention:list",
@@ -10482,7 +10511,6 @@ export type SearchProviderType =
   | "exa"
   | "brave"
   | "serpapi"
-  | "google"
   | "searxng"
   | "keenable"
   | "duckduckgo";
@@ -10776,28 +10804,18 @@ export interface SharePointConnectionTestResult {
   userId?: string;
 }
 
-/** A provider whose upstream service is closing. */
-export interface SearchProviderRetirement {
-  /** ISO date the upstream service stops working. */
-  endsOn: string;
-  /** Plain-English notice shown to users who still have it set up. */
-  notice: string;
-}
-
 export interface SearchProviderInfo {
   type: SearchProviderType;
   name: string;
   description: string;
   configured: boolean;
   supportedTypes: SearchType[];
-  /** Set when the provider is closing: hidden from new setups, kept for existing ones. */
-  retirement?: SearchProviderRetirement;
 }
 
 /** Recorded when web search was moved off a provider whose service shut down. */
 export interface RetiredSearchProviderSwitch {
-  /** The shut-down provider that was primary or fallback. */
-  from: SearchProviderType;
+  /** The shut-down provider that was primary or fallback; it may no longer be a known type. */
+  from: string;
   fromName: string;
   /** The provider now used as primary. */
   to: SearchProviderType;

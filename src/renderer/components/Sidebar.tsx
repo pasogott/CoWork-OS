@@ -20,6 +20,11 @@ import { SidebarNotices } from "./sidebar/SidebarNotices";
 import { SidebarArchivedSessions } from "./sidebar/SidebarArchivedSessions";
 import { groupSessionsByActivity, sidebarResultSnippet } from "./sidebar/sidebar-activity";
 import {
+  NEEDS_YOU_GROUP_LABEL,
+  splitNeedsYouSessions,
+  trackWaitingSince,
+} from "./sidebar/sidebar-needs-you";
+import {
   SESSION_ARCHIVED_EVENT,
   type SessionArchivedDetail,
 } from "../utils/session-archive-events";
@@ -77,6 +82,7 @@ import {
   countSidebarSessionStates,
   filterSidebarSessionsByState,
   getSidebarSessionRowHeight,
+  sidebarSessionNeedsYou,
   withAttentionOverlay,
   type SidebarSessionFilter,
 } from "../utils/sidebar-session-state";
@@ -162,6 +168,8 @@ interface SidebarProps {
    */
   attentionWaiting?: ReadonlyMap<string, string>;
   onSelectTask: (id: string | null) => void;
+  /** Opens a session in a tab of its own: the row menu, Cmd/Ctrl-click and middle-click. */
+  onOpenTaskInNewTab?: (id: string, options?: { activate?: boolean }) => void;
   onOpenAgents?: () => void;
   onOpenBot?: (bot: BotRole) => void | Promise<void>;
   onReopenBot?: (task: Task) => void | Promise<void>;
@@ -611,8 +619,9 @@ export type SidebarVirtualRow =
       id: string;
       label: string;
       action?: "add-workspace";
-      /** A section the person made: its id, session count and whether it's open. */
+      /** A section the person made: its id and whether it's open. */
       userSectionId?: string;
+      /** Sessions in the section, shown beside the label (their sections, and "Needs you"). */
       count?: number;
       expanded?: boolean;
     }
@@ -937,6 +946,7 @@ export function areSidebarPropsEqual(prev: SidebarProps, next: SidebarProps): bo
       (prev.completionAttentionTaskIds || []).join(",") ===
         (next.completionAttentionTaskIds || []).join(",")) &&
     prev.onSelectTask === next.onSelectTask &&
+    prev.onOpenTaskInNewTab === next.onOpenTaskInNewTab &&
     prev.onOpenBot === next.onOpenBot &&
     prev.onReopenBot === next.onReopenBot &&
     prev.onBotUpdated === next.onBotUpdated &&
@@ -974,6 +984,7 @@ function SidebarComponent({
   completionAttentionTaskIds = [],
   attentionWaiting,
   onSelectTask,
+  onOpenTaskInNewTab,
   onOpenAgents,
   onOpenBot,
   onReopenBot,
@@ -1663,6 +1674,49 @@ function SidebarComponent({
     [searchedAutomatedTaskTree, sessionStateFilter, activityOf],
   );
 
+  // What lifts a session into the "Needs you" group: the rule behind the Needs you count.
+  const needsYouForGroup = useCallback(
+    (node: TaskTreeNode) => sidebarSessionNeedsYou(node, activityOf),
+    [activityOf],
+  );
+  // When each session started waiting, tracked over every session (not just the ones a search
+  // shows), so the group keeps its order while the person reads it.
+  const waitingSinceRef = useRef<ReadonlyMap<string, number>>(new Map());
+  const waitingSince = useMemo(() => {
+    const next = trackWaitingSince(
+      waitingSinceRef.current,
+      taskTree.filter(needsYouForGroup).map((node) => node.task.id),
+      Date.now(),
+    );
+    waitingSinceRef.current = next;
+    return next;
+  }, [taskTree, needsYouForGroup]);
+  // Sessions that need you rise into one group above Pinned, out of pinned items, projects,
+  // recents and the automated drawer, so each is listed once. Only for the full list: the Needs
+  // you filter already lists just them, and the Running filter is about something else. The
+  // "Group by activity" view keeps its own Needs you group, which it can collapse.
+  const needsYouSplit = useMemo(
+    () =>
+      sessionStateFilter === "all" && !groupByActivity
+        ? splitNeedsYouSessions([...filteredTaskTree, ...filteredAutomatedTaskTree], {
+            needsYou: needsYouForGroup,
+            waitingSince: (taskId) => waitingSince.get(taskId),
+          })
+        : null,
+    [
+      filteredAutomatedTaskTree,
+      filteredTaskTree,
+      groupByActivity,
+      needsYouForGroup,
+      sessionStateFilter,
+      waitingSince,
+    ],
+  );
+  const needsYouGroupIds = useMemo(
+    () => new Set(needsYouSplit?.group.map((node) => node.task.id) ?? []),
+    [needsYouSplit],
+  );
+
   const effectiveCollapsedTasks = useMemo(
     () => (hasSessionSearch || hasSessionStateFilter ? new Set<string>() : collapsedTasks),
     [collapsedTasks, hasSessionSearch, hasSessionStateFilter],
@@ -1697,11 +1751,12 @@ function SidebarComponent({
   const pinnedTaskTree = useMemo(
     () =>
       [...filteredTaskTree, ...filteredAutomatedTaskTree]
-        .filter((node) => node.task.pinned)
+        .filter((node) => node.task.pinned && !needsYouGroupIds.has(node.task.id))
         .sort(compareTaskTreeNodes),
-    [filteredAutomatedTaskTree, filteredTaskTree],
+    [filteredAutomatedTaskTree, filteredTaskTree, needsYouGroupIds],
   );
-  // The person's own sections take their sessions out of the day and project lists.
+  // The person's own sections take their sessions out of the day and project lists. A session
+  // that needs you has already left for the group on top, and comes back to its section after.
   const sidebarSections = useMemo(
     () => normalizeSidebarSections(workspaceNavSettings),
     [workspaceNavSettings],
@@ -1709,10 +1764,10 @@ function SidebarComponent({
   const sectionSplit = useMemo(
     () =>
       splitBySections(
-        filteredTaskTree.filter((node) => !node.task.pinned),
+        filteredTaskTree.filter((node) => !node.task.pinned && !needsYouGroupIds.has(node.task.id)),
         sidebarSections,
       ),
-    [filteredTaskTree, sidebarSections],
+    [filteredTaskTree, needsYouGroupIds, sidebarSections],
   );
   const unpinnedTaskTree = sectionSplit.rest;
   const updateSidebarSections = useCallback(
@@ -1724,8 +1779,11 @@ function SidebarComponent({
     [updateWorkspaceNavSettings],
   );
   const unpinnedAutomatedTaskTree = useMemo(
-    () => filteredAutomatedTaskTree.filter((node) => !node.task.pinned),
-    [filteredAutomatedTaskTree],
+    () =>
+      filteredAutomatedTaskTree.filter(
+        (node) => !node.task.pinned && !needsYouGroupIds.has(node.task.id),
+      ),
+    [filteredAutomatedTaskTree, needsYouGroupIds],
   );
   const automatedStateCounts = useMemo(
     () => countSidebarSessionStates(unpinnedAutomatedTaskTree, activityOf),
@@ -1931,6 +1989,17 @@ function SidebarComponent({
       }
     };
 
+    // What needs you sits above everything else, with its count. No header when it's empty.
+    if (needsYouSplit && needsYouSplit.group.length > 0) {
+      rows.push({
+        kind: "section-header",
+        id: "section:needs-you",
+        label: NEEDS_YOU_GROUP_LABEL,
+        count: needsYouSplit.group.length,
+      });
+      appendTaskRows(needsYouSplit.group, "user");
+    }
+
     if (pinnedTaskTree.length > 0 || pinnedWorkspaceGroups.length > 0) {
       rows.push({ kind: "section-header", id: "section:pinned", label: "Pinned" });
       appendTaskRows(pinnedTaskTree, "user");
@@ -2036,6 +2105,7 @@ function SidebarComponent({
     hasSessionStateFilter,
     isLoadingMoreTasks,
     isWorkspaceExpanded,
+    needsYouSplit,
     pinnedTaskTree,
     pinnedWorkspaceGroups,
     regularWorkspaceGroups,
@@ -2626,6 +2696,22 @@ function SidebarComponent({
               onClick={(e) => e.stopPropagation()}
               onMouseDown={(e) => e.stopPropagation()}
             >
+              {onOpenTaskInNewTab && (
+                <button
+                  type="button"
+                  className="sidebar-workspace-menu-option"
+                  role="menuitem"
+                  data-menu-option="open-in-new-tab"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setMenuOpenTaskId(null);
+                    onOpenTaskInNewTab(task.id);
+                  }}
+                >
+                  <AppWindow size={16} />
+                  <span>Open in new tab</span>
+                </button>
+              )}
               <button
                 type="button"
                 className="sidebar-workspace-menu-option"
@@ -2692,10 +2778,20 @@ function SidebarComponent({
       <div
         className={`task-item cli-task-item ${activity || resultSnippet ? "cli-task-item-with-activity" : ""} ${highlightSelection && selectedTaskId === task.id ? "task-item-selected" : ""} ${isSubAgent ? "task-item-subagent" : ""} ${node.synthetic ? "task-item-group-root" : ""} ${modeClass} ${hasChildren ? "task-item-has-children" : ""} ${showCompletionAttention ? "task-completion-unread" : ""} ${isActiveSessionStatus(rowStatus) ? "task-item-running" : ""}`}
         data-task-id={node.synthetic ? undefined : task.id}
-        onClick={() => {
+        onClick={(event) => {
           if (node.synthetic) return;
           if (renameTaskId === task.id) return;
+          // Cmd/Ctrl-click opens the session in a tab behind this one; add Shift to switch to it.
+          if (onOpenTaskInNewTab && (event.metaKey || event.ctrlKey)) {
+            onOpenTaskInNewTab(task.id, { activate: event.shiftKey });
+            return;
+          }
           onSelectTask(task.id);
+        }}
+        onAuxClick={(event) => {
+          if (event.button !== 1 || node.synthetic || !onOpenTaskInNewTab) return;
+          event.preventDefault();
+          onOpenTaskInNewTab(task.id);
         }}
         style={
           {
@@ -3047,6 +3143,9 @@ function SidebarComponent({
           className="sidebar-navigation-section-header"
         >
           <span>{row.label}</span>
+          {row.count !== undefined && (
+            <span className="sidebar-navigation-section-count">{row.count}</span>
+          )}
           {row.action === "add-workspace" && (
             <>
               <button

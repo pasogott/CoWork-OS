@@ -407,6 +407,9 @@ import type {
   MailboxSenderCleanupDigest,
   MailboxThreadDetail,
   MailboxThreadListItem,
+  MailboxThreadTaskLink,
+  MailboxThreadTaskResult,
+  MailboxTriageCounts,
 } from "../shared/mailbox";
 import type {
   ActivityActorType,
@@ -2367,6 +2370,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke(IPC_CHANNELS.MAILBOX_SYNC, { limit, source }),
   listMailboxThreads: (query?: MailboxListThreadsInput) =>
     ipcRenderer.invoke(IPC_CHANNELS.MAILBOX_LIST_THREADS, query),
+  getMailboxTriageCounts: (query?: { accountId?: string }) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MAILBOX_TRIAGE_COUNTS, query) as Promise<MailboxTriageCounts>,
+  getMailboxThreadTask: (threadId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MAILBOX_THREAD_TASK_GET, {
+      threadId,
+    }) as Promise<MailboxThreadTaskLink | null>,
+  createMailboxThreadTask: (threadId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MAILBOX_THREAD_TASK_CREATE, {
+      threadId,
+    }) as Promise<MailboxThreadTaskResult>,
   getMailboxThread: (threadId: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.MAILBOX_GET_THREAD, threadId),
   listMailboxEvents: (limit?: number, threadId?: string) =>
@@ -5119,6 +5132,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke(IPC_CHANNELS.SUGGESTIONS_SNOOZE, workspaceId, suggestionId, snoozedUntil),
   editSuggestion: (workspaceId: string, suggestionId: string, editedPrompt: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.SUGGESTIONS_EDIT, workspaceId, suggestionId, editedPrompt),
+  rateSuggestion: (workspaceId: string, suggestionId: string, rating: "up" | "down" | null) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SUGGESTIONS_RATE, workspaceId, suggestionId, rating),
   addSuggestionAsCommitment: (workspaceId: string, suggestionId: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.SUGGESTIONS_ADD_COMMITMENT, workspaceId, suggestionId),
   // Today's calendar cards
@@ -5143,6 +5158,16 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke(IPC_CHANNELS.MAIL_REPLY_DRAFTS_SET_ENABLED, enabled),
   dismissMailReplyDraftsOffer: () =>
     ipcRenderer.invoke(IPC_CHANNELS.MAIL_REPLY_DRAFTS_DISMISS_OFFER),
+  // Morning prep on Today (opt-in)
+  getTodayPrepSettings: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.TODAY_PREP_GET_SETTINGS) as Promise<{
+      enabled: boolean;
+      time: string;
+    }>,
+  setTodayPrepSettings: (patch: { enabled?: boolean; time?: string }) =>
+    ipcRenderer.invoke(IPC_CHANNELS.TODAY_PREP_SET_SETTINGS, patch) as Promise<
+      { ok: true; settings: { enabled: boolean; time: string } } | { ok: false }
+    >,
   actOnSuggestion: (workspaceId: string, suggestionId: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.SUGGESTIONS_ACT, workspaceId, suggestionId),
 
@@ -6203,6 +6228,11 @@ export interface ElectronAPI {
   getMailboxClientState: () => Promise<MailboxClientState>;
   syncMailbox: (limit?: number, source?: "auto" | "manual") => Promise<MailboxSyncResult>;
   listMailboxThreads: (query?: MailboxListThreadsInput) => Promise<MailboxThreadListItem[]>;
+  getMailboxTriageCounts: (query?: { accountId?: string }) => Promise<MailboxTriageCounts>;
+  /** The session started from this message with Create task, if it still exists. */
+  getMailboxThreadTask: (threadId: string) => Promise<MailboxThreadTaskLink | null>;
+  /** Starts a session for the message, or returns the one already started from it. */
+  createMailboxThreadTask: (threadId: string) => Promise<MailboxThreadTaskResult>;
   getMailboxThread: (threadId: string) => Promise<MailboxThreadDetail | null>;
   listMailboxEvents: (limit?: number, threadId?: string) => Promise<MailboxEvent[]>;
   listMailboxAutomations: (query?: {
@@ -7156,7 +7186,6 @@ export interface ElectronAPI {
       | "exa"
       | "brave"
       | "serpapi"
-      | "google"
       | "searxng"
       | "keenable"
       | "duckduckgo"
@@ -7166,7 +7195,6 @@ export interface ElectronAPI {
       | "exa"
       | "brave"
       | "serpapi"
-      | "google"
       | "searxng"
       | "keenable"
       | "duckduckgo"
@@ -7179,7 +7207,6 @@ export interface ElectronAPI {
       | "exa"
       | "brave"
       | "serpapi"
-      | "google"
       | "searxng"
       | "keenable"
       | "duckduckgo"
@@ -7189,21 +7216,12 @@ export interface ElectronAPI {
       | "exa"
       | "brave"
       | "serpapi"
-      | "google"
       | "searxng"
       | "keenable"
       | "duckduckgo"
       | null;
     providers: Array<{
-      type:
-        | "tavily"
-        | "exa"
-        | "brave"
-        | "serpapi"
-        | "google"
-        | "searxng"
-        | "keenable"
-        | "duckduckgo";
+      type: "tavily" | "exa" | "brave" | "serpapi" | "searxng" | "keenable" | "duckduckgo";
       name: string;
       description: string;
       configured: boolean;
@@ -7562,7 +7580,9 @@ export interface ElectronAPI {
     costReceiptEnabled?: boolean;
     autoOpenTurnOutput?: boolean;
     runningSendMode?: "steer" | "queue";
+    rightPanelMode?: "docked" | "floating";
     subAgentStatsEnabled?: boolean;
+    todayFeedEnabled?: boolean;
     disclaimerAccepted?: boolean;
     onboardingCompleted?: boolean;
     onboardingCompletedAt?: string;
@@ -7597,7 +7617,9 @@ export interface ElectronAPI {
     costReceiptEnabled?: boolean;
     autoOpenTurnOutput?: boolean;
     runningSendMode?: "steer" | "queue";
+    rightPanelMode?: "docked" | "floating";
     subAgentStatsEnabled?: boolean;
+    todayFeedEnabled?: boolean;
     disclaimerAccepted?: boolean;
     onboardingCompleted?: boolean;
     onboardingCompletedAt?: string;
@@ -9104,6 +9126,12 @@ export interface ElectronAPI {
   discardMailReplyDraft: (draftId: string) => Promise<MailReplyDraftCardOutcome>;
   setMailReplyDraftsEnabled: (enabled: boolean) => Promise<{ ok: boolean }>;
   dismissMailReplyDraftsOffer: () => Promise<{ ok: boolean }>;
+  /** Morning prep on Today: on/off and its local time ("HH:MM"). */
+  getTodayPrepSettings: () => Promise<{ enabled: boolean; time: string }>;
+  setTodayPrepSettings: (patch: {
+    enabled?: boolean;
+    time?: string;
+  }) => Promise<{ ok: true; settings: { enabled: boolean; time: string } } | { ok: false }>;
   dismissCalendarProposal: (proposalId: string) => Promise<{ ok: boolean }>;
   holdCalendarTimeForSuggestion: (data: {
     workspaceId: string;
@@ -9120,6 +9148,12 @@ export interface ElectronAPI {
     workspaceId: string,
     suggestionId: string,
     editedPrompt: string,
+  ) => Promise<{ success: boolean }>;
+  /** Thumbs on a Today suggestion card; null takes the rating back. */
+  rateSuggestion: (
+    workspaceId: string,
+    suggestionId: string,
+    rating: "up" | "down" | null,
   ) => Promise<{ success: boolean }>;
   actOnSuggestion: (
     workspaceId: string,
