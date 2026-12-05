@@ -285,6 +285,7 @@ import {
   wasComposerDraftSent,
 } from "../agent/runtime/composer-draft-sent-check";
 import { SessionRetentionService } from "../sessions/SessionRetentionService";
+import { createTaskDeleter } from "../sessions/task-deletion";
 
 import { ActivityRepository } from "../activity/activity-repository-facades";
 
@@ -549,6 +550,12 @@ import {
 } from "../../shared/google-workspace";
 import { setupTaskTraceHandlers } from "./task-trace-handlers";
 import { setupSessionArchiveHandlers } from "./session-archive-handlers";
+import { pickTasteImages, setupTasteHandlers } from "./taste-handlers";
+import { pickBotExampleFile, setupBotExamplesHandlers } from "./bot-examples-handlers";
+import { getBotExamplesStore } from "../agents/bot-examples-store";
+import { defaultBotExampleExtractors, importBotExampleFile } from "../agents/bot-example-import";
+import { getTasteManager } from "../settings/taste-manager";
+import { describeAndStoreTaste } from "../settings/taste-describe";
 import { createTaskReadHandler } from "./task-read-authorization";
 import { PrincipalCapabilityMiddleware } from "../security/PrincipalCapabilityMiddleware";
 import { buildVideoPreviewTranscodeArgs } from "./video-preview-transcode";
@@ -6104,49 +6111,16 @@ export async function setupIpcHandlers(
     },
   );
 
-  /** Delete one task and everything derived from it (the TASK_DELETE path). */
-  const deleteTaskCompletely = async (id: string): Promise<void> => {
-    const existingTask = await taskRepo.findById(id);
-    // Capture only validated durable refs while the receipt events still
-    // exist. Release them after the DB delete succeeds so a failed delete
-    // leaves the task and its attachments retryable.
-    const queuedAttachmentRefs = agentDaemon.captureQueuedAttachmentRefsForTask(id);
-
-    // Cancel the task if it's running
-    await agentDaemon.cancelTask(id);
-    // Its in-app browser pages (native tab views stay alive while hidden) go with it.
-    closeBrowserTabViewsForTask(id);
-
-    // Best-effort cleanup of on-disk worktree resources before metadata deletion.
-    if (existingTask?.worktreePath || existingTask?.worktreeBranch) {
-      try {
-        await agentDaemon.getWorktreeManager().cleanup(id, true);
-      } catch (error) {
-        logger.warn(`[TASK_DELETE] Worktree cleanup failed for ${id}:`, error);
-      }
-    }
-
-    // Delete from database. An explicit user delete also removes the memory derived from
-    // the task (archive memories, KG facts, Playbook evidence) in the same transaction.
-    await taskRepo.delete(id, { purgeDerivedMemory: true });
-    agentDaemon.forgetUnsavedUntrustedSources(id);
-    agentDaemon.releaseCapturedQueuedAttachmentRefs(id, queuedAttachmentRefs);
-    // Its record of file changes for Undo (the kept copies expire on their own).
-    await agentDaemon
-      .getTurnChangeJournal()
-      .forget(id)
-      .catch(() => {});
-
-    // Then the task's file-side memory: transcripts and Chronicle observations.
-    if (existingTask) {
-      const workspace = await workspaceRepo.findById(existingTask.workspaceId);
-      await MemoryWorkspacePurgeService.purgeTaskFiles({
-        taskId: id,
-        workspacePath: workspace?.path,
-        purgeDerivedMemory: true,
-      });
-    }
-  };
+  // Deleting a task for good (the TASK_DELETE path); a temporary session takes the tasks it
+  // started with it.
+  const { deleteTaskCompletely, deleteLeftoverTemporarySessions } = createTaskDeleter({
+    tasks: taskRepo,
+    workspaces: workspaceRepo,
+    daemon: agentDaemon,
+    closeBrowserTabViews: closeBrowserTabViewsForTask,
+    purgeTaskFiles: (params) => MemoryWorkspacePurgeService.purgeTaskFiles(params),
+    logger,
+  });
 
   // Settings > Storage session cleanup: automatic archiving and deleting old archived sessions,
   // and a preview or run of both now. The owner's decision; pinned and running sessions are
@@ -6256,12 +6230,7 @@ export async function setupIpcHandlers(
   setTimeout(() => {
     void (async () => {
       try {
-        const ids = await taskRepo.findTemporaryTaskIds();
-        for (const id of ids) {
-          await deleteTaskCompletely(id).catch((error) =>
-            logger.warn(`[Temporary session] Could not delete ${id}:`, error),
-          );
-        }
+        await deleteLeftoverTemporarySessions();
       } catch (error) {
         logger.warn("[Temporary session] Startup cleanup failed:", error);
       }
@@ -6296,7 +6265,11 @@ export async function setupIpcHandlers(
       throw new Error("The scratch workspace for work without a folder can't be removed.");
     }
     const tasks = await taskRepo.findByWorkspace(workspaceId);
-    for (const task of tasks) await deleteTaskCompletely(task.id);
+    for (const task of tasks) {
+      // A temporary session's sub-agents are already gone with it.
+      if (!(await taskRepo.findById(task.id))) continue;
+      await deleteTaskCompletely(task.id);
+    }
     const memory = await MemoryWorkspacePurgeService.purgeWorkspace({
       id: workspaceId,
       path: workspace.path,
@@ -10257,6 +10230,11 @@ export async function setupIpcHandlers(
     if (!success) {
       throw new Error("Agent role not found or cannot be deleted");
     }
+    try {
+      getBotExamplesStore().remove(validated);
+    } catch (error) {
+      console.warn("[AgentRoles] Could not remove the deleted bot's examples:", error);
+    }
     return true;
   });
 
@@ -11919,6 +11897,40 @@ export async function setupIpcHandlers(
     assertTrustedSender: assertTrustedMailboxSender,
   });
   setupTodayPrepHandlers({ prep: todayPrep, assertTrustedSender: assertTrustedMailboxSender });
+
+  // Taste profile: interests, looks and saved references that design work follows.
+  setupTasteHandlers({
+    taste: getTasteManager(),
+    pickImages: pickTasteImages,
+    describe: describeAndStoreTaste,
+    notifyChanged: () => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send(IPC_CHANNELS.TASTE_CHANGED);
+      }
+    },
+    assertTrustedSender: (event) => {
+      const senderWindow = BrowserWindow.fromWebContents(event.sender);
+      const mainWindow = getMainWindow();
+      if (!senderWindow || !mainWindow || senderWindow !== mainWindow) {
+        throw new Error("The taste profile is restricted to the main app window");
+      }
+    },
+  });
+
+  // Bot reference examples: finished work a bot's tasks should match.
+  setupBotExamplesHandlers({
+    store: getBotExamplesStore(),
+    roleExists: async (roleId) => Boolean(await agentRoleRepo.findById(roleId)),
+    pickFile: pickBotExampleFile,
+    importFile: (filePath) => importBotExampleFile(filePath, defaultBotExampleExtractors),
+    assertTrustedSender: (event) => {
+      const senderWindow = BrowserWindow.fromWebContents(event.sender);
+      const mainWindow = getMainWindow();
+      if (!senderWindow || !mainWindow || senderWindow !== mainWindow) {
+        throw new Error("Bot examples are restricted to the main app window");
+      }
+    },
+  });
 
   // Memory Hub "Review": automatic commitment expiries with undo.
   setupMemoryReviewHandlers({

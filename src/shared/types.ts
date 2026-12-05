@@ -2708,7 +2708,8 @@ export interface AgentConfig {
   retainMemory?: boolean;
   /**
    * A temporary session: it doesn't use or add to memory, learning or Chronicle, and it is
-   * deleted for good once you leave it (or when the app next starts).
+   * deleted for good once you leave it (or when the app next starts), with the sub-agent
+   * tasks it started. Those tasks do not carry this flag; the delete finds them by lineage.
    */
   temporary?: boolean;
   /**
@@ -8895,6 +8896,18 @@ export const IPC_CHANNELS = {
   PERSONALITY_GET_CONFIG_V2: "personality:getConfigV2",
   PERSONALITY_SAVE_CONFIG_V2: "personality:saveConfigV2",
 
+  // Taste profile (interests, looks, saved references) that design work follows
+  TASTE_GET: "taste:get",
+  TASTE_SAVE: "taste:save",
+  TASTE_ADD_IMAGES: "taste:addImages",
+  TASTE_DESCRIBE: "taste:describe",
+  TASTE_CHANGED: "taste:changed", // Event sent to UI when the profile changes
+
+  // Bot reference examples: finished work a bot's tasks should match
+  BOT_EXAMPLES_GET: "botExamples:get",
+  BOT_EXAMPLES_SAVE: "botExamples:save",
+  BOT_EXAMPLES_IMPORT: "botExamples:import",
+
   // Task Queue
   QUEUE_GET_STATUS: "queue:getStatus",
   QUEUE_GET_SETTINGS: "queue:getSettings",
@@ -9136,6 +9149,7 @@ export const IPC_CHANNELS = {
   SSH_TUNNEL_DISCONNECT: "sshTunnel:disconnect",
   SSH_TUNNEL_GET_STATUS: "sshTunnel:getStatus",
   SSH_TUNNEL_TEST_CONNECTION: "sshTunnel:testConnection",
+  SSH_TUNNEL_SCAN_HOST_KEY: "sshTunnel:scanHostKey",
 
   // Live Canvas (Agent-driven visual workspace)
   CANVAS_GET_SESSION: "canvas:getSession",
@@ -11867,6 +11881,28 @@ export interface SSHTunnelConfig {
   maxReconnectAttempts?: number;
   /** Connection timeout in milliseconds */
   connectionTimeoutMs?: number;
+  /**
+   * Host key the person confirmed in the app, as "<keytype> <base64>". When set it is the only
+   * key accepted for this host; when unset the user's own OpenSSH known_hosts decides.
+   */
+  hostKey?: string;
+}
+
+/**
+ * Why an SSH connection was refused at host-key verification:
+ * - "unknown": no trusted key for the host yet (not pinned, not in known_hosts)
+ * - "changed": the server presented a key that differs from the trusted one
+ */
+export type SSHHostKeyIssue = "unknown" | "changed";
+
+/** A host key read from the server, shown to the person before they trust it */
+export interface SSHHostKeyScanResult {
+  /** Key type, e.g. ssh-ed25519 */
+  keyType: string;
+  /** Public key as "<keytype> <base64>", the form stored in SSHTunnelConfig.hostKey */
+  publicKey: string;
+  /** OpenSSH-style fingerprint, "SHA256:<unpadded base64>" */
+  fingerprint: string;
 }
 
 /**
@@ -11887,6 +11923,8 @@ export interface SSHTunnelStatus {
   pid?: number;
   /** Local tunnel endpoint (e.g., ws://127.0.0.1:18789) */
   localEndpoint?: string;
+  /** Set when the last failure was a host-key verification failure */
+  hostKeyIssue?: SSHHostKeyIssue;
 }
 
 // ============ Remote Gateway Connection Types ============

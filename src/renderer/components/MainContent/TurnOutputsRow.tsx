@@ -14,6 +14,7 @@ import { FileChipIcon } from "../markdown-components";
 import { useFileActionMenu } from "../FileActionMenu";
 import { useKeepFileCurrent } from "../KeepFileCurrent/keep-file-current-context";
 import type { TurnOutputFile } from "./turn-outputs";
+import { TruncatedText } from "../TruncatedText";
 
 const MAX_VISIBLE_FILES = 3;
 
@@ -24,9 +25,10 @@ function getFileName(filePath: string): string {
 export function describeTurnOutputs(files: TurnOutputFile[]): string {
   const count = files.length;
   const noun = count === 1 ? "file" : "files";
-  return files.every((file) => file.action === "updated")
-    ? `Updated ${count} ${noun}`
-    : `Created ${count} ${noun}`;
+  if (files.every((file) => file.action === "updated")) return `Updated ${count} ${noun}`;
+  // A turn that both made and edited files: "Created" would call the edited ones new.
+  if (files.some((file) => file.action === "updated")) return `Changed ${count} ${noun}`;
+  return `Created ${count} ${noun}`;
 }
 
 /** Lines added and removed across a turn's files, or null when none had counts. */
@@ -80,13 +82,14 @@ function TurnUndoConfirm({
   return (
     <div className="turn-undo-confirm" role="group" aria-label="Undo this turn's file changes">
       <div className="turn-undo-confirm-title">
-        Put {changeSet.files.length === 1 ? "this file" : `these ${changeSet.files.length} files`}{" "}
-        back as they were before this turn?
+        {changeSet.files.length === 1
+          ? "Put this file back as it was before this turn?"
+          : `Put these ${changeSet.files.length} files back as they were before this turn?`}
       </div>
       <ul className="turn-undo-files">
         {changeSet.files.map((file) => (
           <li key={file.path} className="turn-undo-file" title={file.path}>
-            <span className="turn-undo-file-name">{file.displayPath}</span>
+            <TruncatedText className="turn-undo-file-name" mode="start" text={file.displayPath} />
             <span className="turn-undo-file-meta">
               {file.kind === "created" ? "moves to the Trash" : KIND_TEXT[file.kind]}
               {typeof file.added === "number" && typeof file.removed === "number"
@@ -203,7 +206,12 @@ export function TurnOutputsRow({
               title={`${file.path}${keptText ? `\n${keptText}` : ""}\n\nClick to open - Right-click for more options`}
             >
               <FileChipIcon filePath={file.path} />
-              <span className="turn-outputs-file-name">{getFileName(file.path)}</span>
+              <TruncatedText
+                className="turn-outputs-file-name"
+                mode="middle"
+                text={getFileName(file.path)}
+                title={null}
+              />
               {keptText && (
                 <RefreshCw size={11} className="turn-outputs-file-kept" aria-label={keptText} />
               )}

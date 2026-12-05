@@ -448,6 +448,8 @@ import type {
   RemoteGatewayConfig,
   RemoteGatewayConnectionState,
   RemoteGatewayStatus,
+  SSHHostKeyIssue,
+  SSHHostKeyScanResult,
   SSHTunnelConfig,
   SSHTunnelStatus,
   SkillSearchResult,
@@ -3827,6 +3829,24 @@ contextBridge.exposeInMainWorld("electronAPI", {
       ipcRenderer.removeListener(IPC_CHANNELS.PERSONALITY_SETTINGS_CHANGED, subscription);
   },
 
+  // Taste profile APIs
+  getTasteProfile: () => ipcRenderer.invoke(IPC_CHANNELS.TASTE_GET),
+  saveTasteProfile: (update: import("../shared/taste").TasteProfileUpdate) =>
+    ipcRenderer.invoke(IPC_CHANNELS.TASTE_SAVE, update),
+  addTasteImages: () => ipcRenderer.invoke(IPC_CHANNELS.TASTE_ADD_IMAGES),
+  describeTaste: () => ipcRenderer.invoke(IPC_CHANNELS.TASTE_DESCRIBE),
+  onTasteChanged: (callback: () => void) => {
+    const subscription = () => callback();
+    ipcRenderer.on(IPC_CHANNELS.TASTE_CHANGED, subscription);
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.TASTE_CHANGED, subscription);
+  },
+
+  // Bot reference examples APIs
+  getBotExamples: (roleId: string) => ipcRenderer.invoke(IPC_CHANNELS.BOT_EXAMPLES_GET, roleId),
+  saveBotExamples: (roleId: string, examples: import("../shared/bot-examples").BotExampleDraft[]) =>
+    ipcRenderer.invoke(IPC_CHANNELS.BOT_EXAMPLES_SAVE, { roleId, examples }),
+  importBotExample: () => ipcRenderer.invoke(IPC_CHANNELS.BOT_EXAMPLES_IMPORT),
+
   // Queue APIs
   getQueueStatus: () => ipcRenderer.invoke(IPC_CHANNELS.QUEUE_GET_STATUS),
   getQueueSettings: () => ipcRenderer.invoke(IPC_CHANNELS.QUEUE_GET_SETTINGS),
@@ -4264,6 +4284,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   getSSHTunnelStatus: () => ipcRenderer.invoke(IPC_CHANNELS.SSH_TUNNEL_GET_STATUS),
   testSSHTunnelConnection: (config: SSHTunnelConfig) =>
     ipcRenderer.invoke(IPC_CHANNELS.SSH_TUNNEL_TEST_CONNECTION, config),
+  scanSSHHostKey: (target: { host: string; sshPort: number }) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SSH_TUNNEL_SCAN_HOST_KEY, target),
 
   // Device Fleet
   listManagedDevices: () => ipcRenderer.invoke(IPC_CHANNELS.DEVICE_LIST_MANAGED),
@@ -7772,6 +7794,27 @@ export interface ElectronAPI {
   getPersonalityPreview: (draft: Any, contextMode?: string) => Promise<Any>;
   getPersonalityTraitPresets: () => Promise<Any>;
   onPersonalitySettingsChanged: (callback: (settings: Any) => void) => () => void;
+  // Taste profile APIs
+  getTasteProfile: () => Promise<import("../shared/taste").TasteProfileView>;
+  saveTasteProfile: (
+    update: import("../shared/taste").TasteProfileUpdate,
+  ) => Promise<import("../shared/taste").TasteProfileView>;
+  /** Opens an image picker; adds the chosen images as references. */
+  addTasteImages: () => Promise<{
+    view: import("../shared/taste").TasteProfileView;
+    added: number;
+    skipped: Array<{ name: string; reason: string }>;
+  }>;
+  describeTaste: () => Promise<import("../shared/taste").TasteDescribeResult>;
+  onTasteChanged: (callback: () => void) => () => void;
+  // Bot reference examples APIs
+  getBotExamples: (roleId: string) => Promise<import("../shared/bot-examples").BotExample[]>;
+  saveBotExamples: (
+    roleId: string,
+    examples: import("../shared/bot-examples").BotExampleDraft[],
+  ) => Promise<import("../shared/bot-examples").BotExample[]>;
+  /** Opens a file picker and returns the chosen file's text as a draft example. */
+  importBotExample: () => Promise<import("../shared/bot-examples").BotExampleImportResult>;
   // Queue APIs
   getQueueStatus: () => Promise<{
     runningCount: number;
@@ -8250,12 +8293,21 @@ export interface ElectronAPI {
   onRemoteGatewayEvent: (callback: (event: RemoteGatewayEvent) => void) => () => void;
 
   // SSH Tunnel
-  connectSSHTunnel: (config: SSHTunnelConfig) => Promise<{ ok: boolean; error?: string }>;
+  connectSSHTunnel: (
+    config: SSHTunnelConfig,
+  ) => Promise<{ ok: boolean; error?: string; hostKeyIssue?: SSHHostKeyIssue }>;
   disconnectSSHTunnel: () => Promise<{ ok: boolean; error?: string }>;
   getSSHTunnelStatus: () => Promise<SSHTunnelStatus>;
-  testSSHTunnelConnection: (
-    config: SSHTunnelConfig,
-  ) => Promise<{ ok: boolean; latencyMs?: number; error?: string }>;
+  testSSHTunnelConnection: (config: SSHTunnelConfig) => Promise<{
+    ok: boolean;
+    latencyMs?: number;
+    error?: string;
+    hostKeyIssue?: SSHHostKeyIssue;
+  }>;
+  scanSSHHostKey: (target: {
+    host: string;
+    sshPort: number;
+  }) => Promise<{ ok: boolean; hostKey?: SSHHostKeyScanResult; error?: string }>;
 
   // Device Fleet
   listManagedDevices: () => Promise<{ ok: boolean; devices?: ManagedDevice[]; error?: string }>;

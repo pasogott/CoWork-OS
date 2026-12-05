@@ -37,6 +37,7 @@ import {
 import { formatSpawnedAgentLabel } from "../../shared/subagent-presentation";
 import type { BackgroundProcessSummary } from "./tools/background-processes";
 import { editQueuedFollowUp, listQueuedTaskInputs } from "./queued-task-input";
+import { findUndeliveredFollowUpIds, withoutPendingFollowUps } from "./fork-history";
 import type { EditQueuedTaskInput, QueuedTaskInput } from "../../shared/queued-task-input";
 import {
   botWorkspaceId,
@@ -100,6 +101,7 @@ import * as path from "path";
 import { createLogger } from "../utils/logger";
 import { DatabaseManager } from "../database/schema";
 import { recordHostOperation } from "../database/sqlite-instrumentation";
+import { toWorkspaceRelativePath } from "../turn-changes/workspace-relative-path";
 import {
   getDatabaseClient,
   getReportingReader,
@@ -5010,20 +5012,39 @@ export class AgentDaemon extends EventEmitter {
       typeof params.startSeq === "number" && Number.isFinite(params.startSeq)
         ? Math.max(0, Math.floor(params.startSeq))
         : 0;
+    // Messages still waiting in the source task's queue belong to the source task: copied,
+    // the fork would run them too (from their receipts and from the runtime snapshot).
+    const waitingMessageIds = findUndeliveredFollowUpIds(params.events, (event) =>
+      this.resolveLegacyEventType(event),
+    );
     for (const event of params.events) {
-      seq += 1;
-      const payload =
+      const eventType = this.resolveLegacyEventType(event);
+      const sourcePayload =
         event.payload && typeof event.payload === "object" && !Array.isArray(event.payload)
-          ? {
-              ...(event.payload as Record<string, unknown>),
-              forkedFromTaskId: params.sourceTaskId,
-              forkedFromEventId: event.eventId || event.id,
-            }
-          : {
-              value: event.payload,
-              forkedFromTaskId: params.sourceTaskId,
-              forkedFromEventId: event.eventId || event.id,
-            };
+          ? (event.payload as Record<string, unknown>)
+          : undefined;
+      if (
+        eventType === "user_message" &&
+        typeof sourcePayload?.messageId === "string" &&
+        waitingMessageIds.has(sourcePayload.messageId)
+      ) {
+        continue;
+      }
+      seq += 1;
+      const payload = sourcePayload
+        ? {
+            ...sourcePayload,
+            ...(eventType === "conversation_snapshot"
+              ? withoutPendingFollowUps(sourcePayload)
+              : {}),
+            forkedFromTaskId: params.sourceTaskId,
+            forkedFromEventId: event.eventId || event.id,
+          }
+        : {
+            value: event.payload,
+            forkedFromTaskId: params.sourceTaskId,
+            forkedFromEventId: event.eventId || event.id,
+          };
       this.eventRepo.create({
         taskId: params.targetTaskId,
         timestamp: event.timestamp,
@@ -6466,6 +6487,21 @@ export class AgentDaemon extends EventEmitter {
 
   listOrchestrationGraphsByRootTask(rootTaskId: string) {
     return this.getOrchestrationGraphRepository().listSnapshotsByRootTaskId(rootTaskId);
+  }
+
+  /**
+   * Close the orchestration runs rooted at a task and stop what they dispatched. cancelTask
+   * does this for a task that is still working; a finished task can still have a run going
+   * (a background sub-agent), and deleting a session closes it with this.
+   */
+  async cancelOrchestrationRunsForRootTask(rootTaskId: string): Promise<void> {
+    const { unresolvedNodeIds } =
+      await this.orchestrationGraphEngine.cancelRunForRootTask(rootTaskId);
+    if (unresolvedNodeIds.length > 0) {
+      log.warn(
+        `[cancel] ${unresolvedNodeIds.length} delegated node(s) under ${rootTaskId} did not confirm they stopped`,
+      );
+    }
   }
 
   findOrchestrationGraphByTeamRunId(teamRunId: string) {
@@ -12285,7 +12321,11 @@ export class AgentDaemon extends EventEmitter {
       (effectiveType === "file_created" && payload.type !== "directory") ||
       effectiveType === "file_modified" ||
       effectiveType === "file_deleted";
-    const isFinal = effectiveType === "task_completed" || effectiveType === "task_cancelled";
+    // Undo and Review's per-file revert run only on a settled session, so the recount is final.
+    const isFinal =
+      effectiveType === "task_completed" ||
+      effectiveType === "task_cancelled" ||
+      effectiveType === "turn_changes_undone";
     if (!isFileMutation && !isFinal) return;
     const task = this.taskRepo.findById(taskId);
     const workspace = task ? this.workspaceRepo.findById(task.workspaceId) : undefined;
@@ -18908,9 +18948,7 @@ export class AgentDaemon extends EventEmitter {
     if (result.restored.length > 0) {
       this.logEvent(taskId, "turn_changes_undone", {
         turnKey,
-        files: result.restored.map((filePath) =>
-          workspacePath ? path.relative(workspacePath, filePath) || filePath : filePath,
-        ),
+        files: result.restored.map((filePath) => toWorkspaceRelativePath(workspacePath, filePath)),
         complete: result.ok,
       });
     }
@@ -18963,7 +19001,7 @@ export class AgentDaemon extends EventEmitter {
     if (result.ok) {
       this.logEvent(taskId, "turn_changes_undone", {
         turnKey,
-        files: [workspacePath ? path.relative(workspacePath, filePath) || filePath : filePath],
+        files: [toWorkspaceRelativePath(workspacePath, filePath)],
         complete: true,
         part: hunk ? "change" : "file",
       });
