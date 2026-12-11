@@ -1890,6 +1890,7 @@ export const TOOL_GROUPS = {
   ],
   // Write operations - medium risk
   "group:write": [
+    "proof_lab_verify",
     "local_photoshop_create",
     "local_photoshop_edit",
     "native_application_create",
@@ -9564,6 +9565,7 @@ export const CUSTOM_LLM_PROVIDER_TYPES = [
   "venice",
   "synthetic",
   "morse",
+  "atlascloud",
   "kimi-code",
   "kimi-coding",
   "anthropic-compatible",
