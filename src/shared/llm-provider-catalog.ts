@@ -452,7 +452,8 @@ export const CUSTOM_PROVIDER_CATALOG: ProviderCatalogEntry[] = [
     ],
     apiKeyLabel: "Atlas Cloud API Key",
     apiKeyPlaceholder: "sk-...",
-    apiKeyUrl: "https://console.atlascloud.ai/api-keys",
+    apiKeyUrl:
+      "https://console.atlascloud.ai/api-keys?utm_source=github&utm_medium=link&utm_campaign=CoWork-OS",
     description: "OpenAI-compatible Atlas Cloud endpoint for open-weight and hosted models.",
   },
   {
@@ -474,6 +475,22 @@ export const CUSTOM_PROVIDER_CATALOG: ProviderCatalogEntry[] = [
     apiKeyUrl: "https://cloud.atlara.ai",
     description:
       "OpenAI-compatible Atlara endpoint for open models plus Claude and Gemini under one key.",
+  },
+  {
+    id: "hopscotch",
+    name: "Hopscotch",
+    compatibility: "openai",
+    baseUrl: "https://api.hopscotchlabs.ai/v1",
+    defaultModel: "google-aistudio/gemini-4-neon",
+    knownModels: [
+      "google-aistudio/gemini-4-neon",
+      "anthropic/claude-sonnet-5-5",
+      "moonshot-kimi/kimi-k3.1-pro",
+    ],
+    apiKeyLabel: "Hopscotch API Key",
+    apiKeyPlaceholder: "Paste your Hopscotch API key",
+    apiKeyUrl: "https://docs.hopscotchlabs.ai/integrations/overview",
+    description: "OpenAI-compatible LLM router with 500+ models at provider rate-card prices.",
   },
   {
     id: "kimi-code",
