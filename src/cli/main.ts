@@ -19,6 +19,7 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import process from "node:process";
 import readline from "node:readline/promises";
+import { API_KEY_STDIN_FLAG, sendApiKey } from "./api-key-handoff";
 import { ControlPlaneClient, ControlPlaneRequestError } from "./control-plane-client";
 import {
   createDefaultConfig,
@@ -45,6 +46,11 @@ import {
 import { classifyRunOutcome } from "../shared/run-outcome";
 import { followRemoteTask } from "./follow-task";
 import { buildRemoteRunModelPin } from "./run-model-pin";
+import {
+  assertEffortSupported,
+  resolveRunModelSettings,
+  type RunModelFlags,
+} from "./run-model-options";
 import { discoverLocalControlPlane } from "./local-control-plane-discovery";
 import { loadDrillFixture, replayInterruptDrill, runLiveInterruptDrill } from "./drill";
 import {
@@ -97,6 +103,10 @@ const VALUE_FLAGS = new Set([
   "--workspace",
   "--cwd",
   "--timeout-ms",
+  "--effort",
+  "--context-window",
+  "--max-output-tokens",
+  "--trajectory",
   "--limit",
   "--model",
   "--api-key",
@@ -254,6 +264,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         return await tools(ctx);
       case "mcp":
         return await mcp(ctx);
+      case "memory":
+        return await memoryCommand(ctx);
       case "skills":
       case "skill":
         return await skills(ctx);
@@ -764,6 +776,17 @@ async function runTask(ctx: CommandContext): Promise<number> {
     provider: getFlag(ctx.parsed, "--provider"),
     model: getFlag(ctx.parsed, "--model"),
   });
+  if (hasFlag(ctx.parsed, "--trajectory")) {
+    throw new Error("--trajectory records a local run. Leave out --remote to use it.");
+  }
+  const modelSettings = resolveRunModelSettings(readRunModelFlags(ctx.parsed));
+  const noStepLimit = hasFlag(ctx.parsed, "--no-step-limit") ? { noStepLimit: true } : undefined;
+  if (modelSettings?.modelOptions && !modelPin) {
+    throw new Error(
+      "With --remote, --effort, --context-window and --replay-reasoning need --model too.",
+    );
+  }
+  if (modelPin?.providerType) assertEffortSupported(modelSettings, modelPin.providerType);
   const client = await connectedClient(ctx);
   try {
     const cwd = path.resolve(getFlag(ctx.parsed, "--cwd") || process.cwd());
@@ -780,7 +803,9 @@ async function runTask(ctx: CommandContext): Promise<number> {
       ...(getFlag(ctx.parsed, "--permission-mode")
         ? { permissionMode: getFlag(ctx.parsed, "--permission-mode") }
         : {}),
-      ...(modelPin ? { agentConfig: modelPin } : {}),
+      ...(modelPin || modelSettings || noStepLimit
+        ? { agentConfig: { ...modelPin, ...modelSettings, ...noStepLimit } }
+        : {}),
     };
     const created = await client.request(METHODS.TASK_CREATE, params, 30000);
     const receipt = created as Payload | null;
@@ -864,6 +889,22 @@ async function runDirectDetachedTaskProcess(ctx: CommandContext, prompt: string)
   return 0;
 }
 
+function trajectoryPath(parsed: ParsedArgs): string {
+  const file = getFlag(parsed, "--trajectory");
+  return file ? path.resolve(file) : "";
+}
+
+function readRunModelFlags(parsed: ParsedArgs): RunModelFlags {
+  const read = (flag: string) =>
+    hasFlag(parsed, flag) ? (getFlag(parsed, flag) ?? "") : undefined;
+  return {
+    effort: read("--effort"),
+    contextWindow: read("--context-window"),
+    maxOutputTokens: read("--max-output-tokens"),
+    replayReasoning: hasFlag(parsed, "--replay-reasoning"),
+  };
+}
+
 /** Arguments for the local direct runner (`direct-run.ts`) behind `cowork run`. */
 export function buildDirectTaskArgs(parsed: ParsedArgs, prompt: string): string[] {
   return [
@@ -885,8 +926,16 @@ export function buildDirectTaskArgs(parsed: ParsedArgs, prompt: string): string[
     // Pins this run's model on the task; the global default model stays as it is.
     ...(getFlag(parsed, "--provider") ? ["--provider", getFlag(parsed, "--provider")!] : []),
     ...(getFlag(parsed, "--model") ? ["--model", getFlag(parsed, "--model")!] : []),
+    // Request settings for that model. A flag without a value is forwarded, so the runner
+    // refuses it instead of running with the default.
+    ...["--effort", "--context-window", "--max-output-tokens"].flatMap((flag) =>
+      hasFlag(parsed, flag) ? [flag, getFlag(parsed, flag) ?? ""] : [],
+    ),
+    ...(hasFlag(parsed, "--replay-reasoning") ? ["--replay-reasoning"] : []),
+    ...(hasFlag(parsed, "--trajectory") ? ["--trajectory", trajectoryPath(parsed)] : []),
     // Stop with exit code 3 when a person must act (e.g. a PACT sign-in) instead of waiting.
     ...(hasFlag(parsed, "--exit-on-input") ? ["--exit-on-input"] : []),
+    ...(hasFlag(parsed, "--no-step-limit") ? ["--no-step-limit"] : []),
     // Cancel the task and exit 1 when it runs past this limit. Forwarded even without a
     // value, so the runner rejects it instead of running with no limit.
     ...(hasFlag(parsed, "--timeout-ms")
@@ -926,17 +975,27 @@ async function waitForDetachedReadyFile(
   return null;
 }
 
-function runDirectCommandProcess(ctx: CommandContext, directArgs: string[]): Promise<number> {
+/** `apiKey` goes to the runner on stdin: other local accounts can read its arguments. */
+function runDirectCommandProcess(
+  ctx: CommandContext,
+  directArgs: string[],
+  apiKey?: string,
+): Promise<number> {
   const runtime = resolveDirectRuntime();
-  const directRunArgs = [...directArgs, ...(ctx.json ? ["--json"] : [])];
+  const directRunArgs = [
+    ...directArgs,
+    ...(apiKey ? [API_KEY_STDIN_FLAG] : []),
+    ...(ctx.json ? ["--json"] : []),
+  ];
   const launch = buildDirectRuntimeLaunch(runtime, directRunArgs, process.env);
 
   return new Promise((resolve, reject) => {
     const child = spawn(launch.executable, launch.args, {
       cwd: launch.cwd,
-      stdio: "inherit",
+      stdio: apiKey ? ["pipe", "inherit", "inherit"] : "inherit",
       env: launch.env,
     });
+    if (apiKey) sendApiKey(child, apiKey);
     // A `kill <cli pid>` must stop the runner too, not leave it running without the CLI.
     const forwarding = forwardSignalsToChild(child);
     child.on("error", (error) => {
@@ -1305,18 +1364,20 @@ async function providers(ctx: CommandContext): Promise<number> {
       );
       return 1;
     }
-    return runDirectCommandProcess(ctx, [
-      "--providers-configure",
-      "--provider",
-      providerType,
-      ...(getFlag(ctx.parsed, "--api-key") || providerEnvKey(providerType)
-        ? ["--api-key", getFlag(ctx.parsed, "--api-key") || providerEnvKey(providerType)]
-        : []),
-      ...(getFlag(ctx.parsed, "--model") ? ["--model", getFlag(ctx.parsed, "--model")!] : []),
-      ...(getFlag(ctx.parsed, "--base-url")
-        ? ["--base-url", getFlag(ctx.parsed, "--base-url")!]
-        : []),
-    ]);
+    const apiKey = (getFlag(ctx.parsed, "--api-key") || providerEnvKey(providerType)).trim();
+    return runDirectCommandProcess(
+      ctx,
+      [
+        "--providers-configure",
+        "--provider",
+        providerType,
+        ...(getFlag(ctx.parsed, "--model") ? ["--model", getFlag(ctx.parsed, "--model")!] : []),
+        ...(getFlag(ctx.parsed, "--base-url")
+          ? ["--base-url", getFlag(ctx.parsed, "--base-url")!]
+          : []),
+      ],
+      apiKey,
+    );
   }
 
   const client = await connectedClient(ctx);
@@ -1708,9 +1769,47 @@ async function tools(ctx: CommandContext): Promise<number> {
   return 1;
 }
 
+/**
+ * Direct runner arguments of the read-only memory commands (docs/linked-memory-design.md §5):
+ * `cowork mcp serve --memory [--workspace <id|name>] [--history]` and
+ * `cowork memory search "<text>" [--workspace <id|name>] [--limit <n>] [--json]`.
+ * Returns a usage message instead when the command line is incomplete.
+ */
+export function buildMemoryDirectArgs(parsed: ParsedArgs): string[] | { usage: string } {
+  const workspace = getFlag(parsed, "--workspace") || getFlag(parsed, "--workspace-id");
+  const scope = workspace ? ["--workspace-id", workspace] : [];
+  if (parsed.command === "mcp") {
+    if (parsed.rest[0] !== "serve" || !hasFlag(parsed, "--memory")) {
+      return { usage: MCP_SERVE_USAGE };
+    }
+    return ["--memory-mcp-serve", ...scope, ...(hasFlag(parsed, "--history") ? ["--history"] : [])];
+  }
+  const query = parsed.rest.slice(1).join(" ").trim() || getFlag(parsed, "--query") || "";
+  if (parsed.rest[0] !== "search" || !query) return { usage: MEMORY_SEARCH_USAGE };
+  const limit = getFlag(parsed, "--limit");
+  return ["--memory-search", "--query", query, ...scope, ...(limit ? ["--limit", limit] : [])];
+}
+
+const MCP_SERVE_USAGE =
+  "Usage: cowork mcp serve --memory [--workspace <id|name>] [--history]   (read-only memory over stdio)";
+const MEMORY_SEARCH_USAGE =
+  'Usage: cowork memory search "<text>" [--workspace <id|name>] [--limit <n>] [--json]';
+
+async function memoryCommand(ctx: CommandContext): Promise<number> {
+  const args = buildMemoryDirectArgs(ctx.parsed);
+  if (!Array.isArray(args)) return usageError(args.usage);
+  return runDirectCommandProcess(ctx, args);
+}
+
 async function mcp(ctx: CommandContext): Promise<number> {
   const sub = ctx.parsed.rest[0] || "list";
   if (sub === "list") return runDirectCommandProcess(ctx, ["--mcp-list"]);
+  if (sub === "serve") {
+    const args = buildMemoryDirectArgs(ctx.parsed);
+    if (!Array.isArray(args)) return usageError(args.usage);
+    // stdout carries MCP messages: no --json and nothing else printed there.
+    return runDirectCommandProcess({ ...ctx, json: false }, args);
+  }
   if (sub === "add") {
     const name = getFlag(ctx.parsed, "--name") || ctx.parsed.rest[1];
     if (!name)
@@ -1733,7 +1832,7 @@ async function mcp(ctx: CommandContext): Promise<number> {
     if (!id && sub !== "test") return usageError(`Usage: cowork mcp ${sub} <serverId>`);
     return runDirectCommandProcess(ctx, [`--mcp-${sub}`, ...(id ? ["--name", id] : [])]);
   }
-  process.stderr.write("Usage: cowork mcp list|add|remove|enable|disable|test\n");
+  process.stderr.write("Usage: cowork mcp list|add|remove|enable|disable|test|serve\n");
   return 1;
 }
 
@@ -2312,6 +2411,7 @@ const RESERVED_RUN_PROMPTS = new Set([
   "tools",
   "tool",
   "mcp",
+  "memory",
   "skills",
   "skill",
   "models",
@@ -2374,6 +2474,7 @@ function renderCompletions(shell: string): string {
     "logs",
     "tools",
     "mcp",
+    "memory",
     "skills",
     "models",
     "backup",
@@ -2445,8 +2546,8 @@ function usage(): void {
       "  cowork daemon start [--background]",
       "  cowork workspace list",
       "  cowork workspace create [path]",
-      '  cowork run "task prompt" [--cwd <path>] [--workspace-id <id>] [--access-profile <id>] [--permission-mode <mode>] [--provider <type>] [--model <id>] [--detach] [--force] [--exit-on-input] [--timeout-ms <ms>]',
-      '  cowork run "task prompt" --remote [--url <ws-url>] [--token <token>] [--access-profile <id>] [--provider <type>] [--model <id>]',
+      '  cowork run "task prompt" [--cwd <path>] [--workspace-id <id>] [--access-profile <id>] [--permission-mode <mode>] [--provider <type>] [--model <id>] [--effort <level>] [--context-window <tokens>] [--max-output-tokens <tokens>] [--replay-reasoning] [--trajectory <file>] [--detach] [--force] [--exit-on-input] [--no-step-limit] [--timeout-ms <ms>]',
+      '  cowork run "task prompt" --remote [--url <ws-url>] [--token <token>] [--access-profile <id>] [--provider <type>] [--model <id>] [--no-step-limit]',
       "  cowork tail <taskId>",
       "  cowork tasks list [--active] [--cli]",
       "  cowork tasks cancel <taskId>",
@@ -2467,6 +2568,8 @@ function usage(): void {
       "  cowork logs latest|tail|grep",
       "  cowork tools list|info|enable|disable",
       "  cowork mcp list|add|remove|enable|disable|test",
+      "  cowork mcp serve --memory [--workspace <id|name>] [--history]   Read-only CoWork memory for other agents (MCP over stdio)",
+      '  cowork memory search "<text>" [--workspace <id|name>] [--limit <n>] [--json]',
       "  cowork skills list|info|audit",
       "  cowork agent-card [publish on|off]",
       "  cowork models list",

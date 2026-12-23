@@ -1,3 +1,4 @@
+import { ConnectorWritePause } from "./ConnectorWritePause";
 import type {
   BrowserProviderAuthApi,
   BrowserProviderSignIn,
@@ -441,7 +442,7 @@ interface SettingsProps {
   onShowOnboarding?: () => void;
   onboardingCompletedAt?: string;
   workspaceId?: string;
-  onCreateTask?: (title: string, prompt: string) => void;
+  onCreateTask?: (title: string, prompt: string, connectorsOff?: string[]) => void;
   onOpenTask?: (taskId: string) => void;
 }
 
@@ -9984,11 +9985,15 @@ export function Settings({
                   <div className="more-channels-content">
                     {activeIntegrationsSubTab === "git" && <WorktreeSettings />}
                     {activeIntegrationsSubTab === "connectors" && (
-                      <ConnectorsSettings
-                        initialSelection={
-                          addToolsSelection?.kind === "native" ? addToolsSelection : undefined
-                        }
-                      />
+                      <>
+                        <ConnectorWritePause workspaceId={workspaceId} onOpenTask={onOpenTask} />
+                        <ConnectorsSettings
+                          onCreateTask={workspaceId ? onCreateTask : undefined}
+                          initialSelection={
+                            addToolsSelection?.kind === "native" ? addToolsSelection : undefined
+                          }
+                        />
+                      </>
                     )}
                     {activeIntegrationsSubTab === "identity" && (
                       <ContactIdentitySettings workspaceId={workspaceId} />
@@ -9996,11 +10001,14 @@ export function Settings({
                   </div>
                 </div>
               ) : activeTab === "mcp" ? (
-                <MCPSettings
-                  initialSelection={
-                    addToolsSelection?.kind === "mcp" ? addToolsSelection : undefined
-                  }
-                />
+                <>
+                  <ConnectorWritePause workspaceId={workspaceId} onOpenTask={onOpenTask} />
+                  <MCPSettings
+                    initialSelection={
+                      addToolsSelection?.kind === "mcp" ? addToolsSelection : undefined
+                    }
+                  />
+                </>
               ) : activeTab === "tools" ? (
                 <div className="settings-tools-stack">
                   <BuiltinToolsSettings />

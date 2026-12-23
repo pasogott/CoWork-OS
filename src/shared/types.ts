@@ -11,6 +11,7 @@ import type { AccessProfileDefinition, AccessProfileId } from "./access-profiles
 import type { BotDesktopNetwork, BotWorksOn } from "./bot-computer";
 import type { BotFileAccess } from "./bot-containment";
 import type { GameBriefStatus } from "./game-brief";
+import { DEFAULT_OPENAI_SPEECH_VOICE, type OpenAISpeechVoice } from "./openai-voices";
 
 // Core types shared between main and renderer processes
 
@@ -2647,6 +2648,8 @@ export interface AgentConfig {
    * providerType/modelKey authoritative; otherwise tasks follow the global model.
    */
   modelPinned?: boolean;
+  /** Request settings for the pinned model; ignored unless `modelPinned` is set. */
+  modelOptions?: TaskModelOptions;
   /**
    * Optional LLM profile override:
    * - strong: high-capability planning/critical profile
@@ -2947,6 +2950,11 @@ export interface AgentConfig {
   taskStrategySnapshot?: TaskStrategySnapshot;
   /** Enable deep work mode: long-running autonomous execution with research-retry, journaling, auto-report */
   deepWorkMode?: boolean;
+  /**
+   * Plan steps have no time or turn limit of their own, so one step may take as long as the
+   * whole task. The task's own limits (turns, tokens, cost) still end it.
+   */
+  noStepLimit?: boolean;
   /** Persistent `/goal` lifecycle metadata for long-running task objectives. */
   goalMode?: PersistentTaskGoalConfig;
   /** Enable auto-report generation on completion (markdown summary of what was done) */
@@ -9020,6 +9028,12 @@ export const IPC_CHANNELS = {
   WATCHDOG_SAVE_SETTINGS: "watchdog:saveSettings",
 
   // MCP (Model Context Protocol)
+  INCIDENT_COVERAGE: "mcp:incidentCoverage",
+  INCIDENT_REPORT: "mcp:incidentReport",
+  INCIDENT_REVIEW: "mcp:incidentReview",
+  MCP_CONNECTOR_PAUSE_STATUS: "mcp:connectorPauseStatus",
+  MCP_PAUSE_CONNECTOR_WRITES: "mcp:pauseConnectorWrites",
+  MCP_RESUME_CONNECTOR_WRITES: "mcp:resumeConnectorWrites",
   MCP_GET_SETTINGS: "mcp:getSettings",
   MCP_SAVE_SETTINGS: "mcp:saveSettings",
   MCP_ADD_SERVER: "mcp:addServer",
@@ -9402,6 +9416,19 @@ export const IPC_CHANNELS = {
   MEMORY_REPO_BOT_FORGET: "memoryRepo:botForget",
   MEMORY_REPO_BOT_UNDO: "memoryRepo:botUndo",
   MEMORY_REPO_BOT_DELETE_MEMORY: "memoryRepo:botDeleteMemory",
+  // Linked memory: notes kept elsewhere, searched read-only (docs/linked-memory-design.md)
+  LINKED_MEMORY_LIST: "linkedMemory:list",
+  LINKED_MEMORY_ADD: "linkedMemory:add",
+  LINKED_MEMORY_UPDATE: "linkedMemory:update",
+  LINKED_MEMORY_REMOVE: "linkedMemory:remove",
+  LINKED_MEMORY_REFRESH: "linkedMemory:refresh",
+  LINKED_MEMORY_TEST_SEARCH: "linkedMemory:testSearch",
+  LINKED_MEMORY_OPEN: "linkedMemory:open",
+  LINKED_MEMORY_MCP_SERVERS: "linkedMemory:mcpServers",
+  // Memory for other agents: client tokens of the loopback memory endpoint (§5)
+  MEMORY_HOST_LIST: "memoryHost:list",
+  MEMORY_HOST_CREATE_TOKEN: "memoryHost:createToken",
+  MEMORY_HOST_REVOKE_TOKEN: "memoryHost:revokeToken",
   // Importing a Hermes or OpenClaw home (docs/migrating-from-hermes.md)
   AGENT_IMPORT_DETECT: "agentImport:detect",
   AGENT_IMPORT_PREVIEW: "agentImport:preview",
@@ -9491,6 +9518,7 @@ export const IPC_CHANNELS = {
   WORKTREE_SAVE_SETTINGS: "worktree:saveSettings",
 
   // Usage Insights
+  USAGE_PILOT_REPORT: "usageInsights:pilotReport",
   USAGE_INSIGHTS_GET: "usageInsights:get",
   USAGE_INSIGHTS_EARLIEST: "usageInsights:earliest",
   // Daily Briefing
@@ -9662,6 +9690,7 @@ export const CUSTOM_LLM_PROVIDER_TYPES = [
   "hopscotch",
   "bf16",
   "cheaperinference",
+  "scrokroad",
   "kimi-code",
   "kimi-coding",
   "anthropic-compatible",
@@ -9721,6 +9750,20 @@ export interface CachedModelInfo {
   contextLength?: number; // For OpenRouter models
   size?: number; // For Ollama models (in bytes)
   reasoningEfforts?: LLMReasoningEffort[];
+}
+
+/**
+ * Request settings for the model a task is pinned to (`cowork run --effort`,
+ * `--context-window`, `--replay-reasoning`). They describe that model only, so they are
+ * dropped when the task moves to another one.
+ */
+export interface TaskModelOptions {
+  /** Sent with every model call, also to endpoints that get no effort by default. */
+  reasoningEffort?: LLMReasoningEffort;
+  /** The model's context window in tokens; replaces the built-in value for this task. */
+  contextWindow?: number;
+  /** Send earlier `reasoning_content` back on Chat Completions endpoints. */
+  replayReasoning?: boolean;
 }
 
 export interface CustomProviderConfig {
@@ -13453,7 +13496,7 @@ export interface VoiceSettings {
   elevenLabsAgentPhoneNumberId?: string;
 
   /** Selected OpenAI voice name */
-  openaiVoice?: "alloy" | "echo" | "fable" | "onyx" | "nova" | "shimmer";
+  openaiVoice?: OpenAISpeechVoice;
 
   /** Selected Azure OpenAI voice name */
   azureVoice?: "alloy" | "echo" | "fable" | "onyx" | "nova" | "shimmer";
@@ -13558,7 +13601,7 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   enabled: false,
   ttsProvider: "elevenlabs",
   sttProvider: "openai",
-  openaiVoice: "nova",
+  openaiVoice: DEFAULT_OPENAI_SPEECH_VOICE,
   azureVoice: "nova",
   inputMode: "push_to_talk",
   responseMode: "auto",
@@ -13572,9 +13615,9 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
 };
 
 /**
- * Available OpenAI TTS voices
+ * Voices of Azure OpenAI TTS deployments. OpenAI's own are in shared/openai-voices.ts.
  */
-export const OPENAI_VOICES = [
+export const AZURE_OPENAI_VOICES = [
   { id: "alloy", name: "Alloy", description: "Neutral and balanced" },
   { id: "echo", name: "Echo", description: "Warm and conversational" },
   { id: "fable", name: "Fable", description: "Expressive and animated" },

@@ -569,7 +569,11 @@ import { getCustomSkillLoader } from "../agent/custom-skill-loader";
 import { getAwarenessService } from "../awareness/AwarenessService";
 import { CustomSkill, SkillsConfig } from "../../shared/types";
 import { SecureSettingsRepository } from "../database/SecureSettingsRepository";
-import { MCPSettingsManager } from "../mcp/settings";
+import { setupPilotReportHandlers } from "./pilot-report-handlers";
+import { setupConnectorPauseHandlers } from "./connector-pause-handlers";
+import { MCPSettingsManager, maskSalesforceEnv, restoreSalesforceEnv } from "../mcp/settings";
+import { authorizeSalesforce } from "../mcp/oauth/salesforce-setup";
+import { SalesforceSetupSchema } from "../utils/validation";
 import { mcpReadReviewRoute } from "../mcp/configuration-authority";
 import { MCPClientManager } from "../mcp/client/MCPClientManager";
 import { MCPRegistryManager } from "../mcp/registry/MCPRegistryManager";
@@ -699,6 +703,17 @@ import { configuredImageSearch } from "../answer-surfaces/web-image-search";
 import { AnswerImageService } from "../answer-surfaces/AnswerImageService";
 import { AnswerSurfaceStateStore } from "../answer-surfaces/AnswerSurfaceStateStore";
 import { setupMemoryRepoHandlers } from "./memory-repo-handlers";
+import { setupLinkedMemoryHandlers } from "./linked-memory-handlers";
+import { setupMemoryHostHandlers } from "./memory-host-handlers";
+import { getMemoryHostTokenStore } from "../settings/memory-host-tokens";
+import { createMemoryHostEndpoint } from "../mcp/host/memory-host-endpoint";
+import { contextAwarenessAllowsHistory } from "../memory/outbound-memory";
+import { getLinkedMemorySecretStore } from "../settings/linked-memory-secrets";
+import { LinkedMemoryRegistry } from "../memory/linked/LinkedMemoryRegistry";
+import { linkedMemoryCheckoutRoot, removeLinkedGitCheckout } from "../memory/linked/linked-git";
+import { mcpLinkedServerViews } from "../memory/linked/linked-mcp-bridge";
+import { notionConnected } from "../memory/linked/NotionLinkedSource";
+import { LinkedMemorySettingsManager } from "../settings/linked-memory-settings";
 import { setupAgentImportHandlers } from "./agent-import-handlers";
 import { setupStorageHandlers } from "./storage-handlers";
 import { setupPactHandlers } from "./pact-handlers";
@@ -10839,6 +10854,12 @@ export async function setupIpcHandlers(
   );
 
   // Usage Insights
+  setupPilotReportHandlers({
+    db,
+    getMainWindow,
+    findWorkspace: async (id) => workspaceRepo.findById(id),
+    checkRateLimit,
+  });
   ipcMain.handle(
     IPC_CHANNELS.USAGE_INSIGHTS_GET,
     async (_, workspaceId: string, periodDays?: number, rawRange?: unknown) => {
@@ -11558,6 +11579,13 @@ export async function setupIpcHandlers(
   });
 
   // MCP handlers
+  setupConnectorPauseHandlers({
+    db,
+    checkRateLimit,
+    getMainWindow,
+    findWorkspace: async (id) => workspaceRepo.findById(id),
+    attempts: (taskId) => agentDaemon.getToolAttemptRepository().listForTask(taskId),
+  });
   setupMCPHandlers();
 
   // Local AI (MLX-LM / hf-agents / llama.cpp) handlers
@@ -11989,6 +12017,56 @@ export async function setupIpcHandlers(
     },
   });
 
+  // Linked memory: notes kept elsewhere, searched read-only. A new source's file or folder is
+  // chosen in a native picker here, never sent by the renderer; a Git source is cloned into
+  // the profile's linked-memory folder, which Remove deletes again.
+  setupLinkedMemoryHandlers({
+    registry: () => LinkedMemoryRegistry.get(),
+    loadSettings: () => LinkedMemorySettingsManager.load(),
+    saveSettings: (settings) => LinkedMemorySettingsManager.save(settings),
+    pickPath: async (kind) => {
+      const options: Electron.OpenDialogOptions =
+        kind === "markdown_file"
+          ? {
+              properties: ["openFile"],
+              title: "Link a Markdown file",
+              buttonLabel: "Link",
+              filters: [{ name: "Markdown or text", extensions: ["md", "markdown", "txt"] }],
+            }
+          : {
+              properties: ["openDirectory"],
+              title: kind === "obsidian" ? "Link an Obsidian vault" : "Link a folder of notes",
+              buttonLabel: "Link",
+            };
+      const owner = BrowserWindow.getFocusedWindow() ?? getMainWindow();
+      const result =
+        owner && !owner.isDestroyed()
+          ? await dialog.showOpenDialog(owner, options)
+          : await dialog.showOpenDialog(options);
+      return result.canceled ? null : (result.filePaths[0] ?? null);
+    },
+    openPath: (target) => shell.openPath(target),
+    revealPath: (target) => shell.showItemInFolder(target),
+    removeGitCheckout: (sourceId) => removeLinkedGitCheckout(linkedMemoryCheckoutRoot(), sourceId),
+    pathContext: () => ({ memoryRepoRoot: MemoryRepoService.get()?.root ?? null }),
+    memoryFolderReady: () => MemoryRepoService.get()?.isReady() === true,
+    // Remote sources reuse the Notion integration and the configured MCP servers.
+    notionConnected: () => notionConnected(NotionSettingsManager.loadSettings()),
+    mcpServers: () => mcpLinkedServerViews(),
+    // Supermemory and Letta API keys: encrypted, apart from the settings, never returned.
+    secrets: () => getLinkedMemorySecretStore(),
+  });
+
+  // Memory for other agents: client tokens of the loopback memory endpoint (read-only memory
+  // over MCP). Tokens are stored hashed; the endpoint runs only while one exists.
+  setupMemoryHostHandlers({
+    store: () => getMemoryHostTokenStore(),
+    endpoint: createMemoryHostEndpoint({ db: () => db, store: () => getMemoryHostTokenStore() }),
+    workspaceExists: async (workspaceId) =>
+      !isTempWorkspaceId(workspaceId) && Boolean(await workspaceRepo.findById(workspaceId)),
+    historyAvailable: () => contextAwarenessAllowsHistory(getAwarenessService().getConfig()),
+  });
+
   // Import a Hermes or OpenClaw home (Settings > Import, onboarding). The home folder is
   // resolved in main; the renderer only names the source.
   setupAgentImportHandlers({
@@ -12200,6 +12278,7 @@ function setupMCPHandlers(): void {
     for (const server of validated.servers || []) {
       const previous = previousServers.get(server.id);
       assertMcpServerEnableAllowed(previous, server);
+      if (server.env) server.env = restoreSalesforceEnv(server.env, previous?.env);
       // The Workday admin connection is edited only through its own handlers; the
       // renderer sees its secret masked, so a whole-settings save keeps the stored one.
       const workdayAdmin = previous?.workdayAdmin;
@@ -12220,7 +12299,9 @@ function setupMCPHandlers(): void {
     const validated = validateInput(MCPServerConfigSchema, serverConfig, "MCP server config");
     const { id: _id, ...configWithoutId } = validated;
     assertMcpServerEnableAllowed(undefined, { ...configWithoutId, id: "" } as MCPServerConfig);
-    return MCPSettingsManager.addServer(configWithoutId as Omit<MCPServerConfig, "id">);
+    return maskSalesforceEnv(
+      MCPSettingsManager.addServer(configWithoutId as Omit<MCPServerConfig, "id">),
+    );
   });
 
   // Update a server
@@ -12260,7 +12341,7 @@ function setupMCPHandlers(): void {
         // Not running yet: the catalog is built with the setting when servers connect.
       }
     }
-    return updated ? { ...updated, reviewedReadOnlyRoute: undefined } : null;
+    return updated ? { ...maskSalesforceEnv(updated), reviewedReadOnlyRoute: undefined } : null;
   });
 
   // Remove a server
@@ -12349,11 +12430,16 @@ function setupMCPHandlers(): void {
     return MCPRegistryManager.searchServers(validatedOptions);
   });
 
-  ipcMain.handle(IPC_CHANNELS.MCP_REGISTRY_INSTALL, async (_, entryId: string) => {
-    checkRateLimit(IPC_CHANNELS.MCP_REGISTRY_INSTALL);
-    const validatedId = validateInput(StringIdSchema, entryId, "registry entry ID");
-    return MCPRegistryManager.installServer(validatedId);
-  });
+  ipcMain.handle(
+    IPC_CHANNELS.MCP_REGISTRY_INSTALL,
+    async (_, entryId: string, salesforceOrg?: string) => {
+      checkRateLimit(IPC_CHANNELS.MCP_REGISTRY_INSTALL);
+      const validatedId = validateInput(StringIdSchema, entryId, "registry entry ID");
+      if (salesforceOrg === undefined) return MCPRegistryManager.installServer(validatedId);
+      const label = validateInput(StringIdSchema, salesforceOrg, "Salesforce org label").trim();
+      return MCPRegistryManager.installServer(validatedId, undefined, undefined, label);
+    },
+  );
 
   ipcMain.handle(IPC_CHANNELS.MCP_REGISTRY_UNINSTALL, async (_, serverId: string) => {
     const validatedId = validateInput(UUIDSchema, serverId, "server ID");
@@ -12374,7 +12460,7 @@ function setupMCPHandlers(): void {
 
   ipcMain.handle(IPC_CHANNELS.MCP_REGISTRY_UPDATE_SERVER, async (_, serverId: string) => {
     const validatedId = validateInput(UUIDSchema, serverId, "server ID");
-    return MCPRegistryManager.updateServer(validatedId);
+    return maskSalesforceEnv(await MCPRegistryManager.updateServer(validatedId));
   });
 
   // MCP Connector OAuth (Salesforce/Jira)
@@ -12383,6 +12469,16 @@ function setupMCPHandlers(): void {
     const validated = validateInput(MCPConnectorOAuthSchema, payload, "connector oauth");
     // Admin policy connectors.blocked: do not collect tokens for a blocked provider.
     assertMcpServerNotBlocked({ id: "", name: validated.provider, registryId: validated.provider });
+    if (validated.provider === "salesforce") {
+      const setup = validateInput(SalesforceSetupSchema, payload, "Salesforce setup");
+      return authorizeSalesforce(setup, () =>
+        assertMcpServerNotBlocked({
+          id: setup.serverId,
+          name: "Salesforce",
+          registryId: "salesforce",
+        }),
+      );
+    }
     return startConnectorOAuth(validated);
   });
 

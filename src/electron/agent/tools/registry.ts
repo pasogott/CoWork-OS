@@ -1,3 +1,8 @@
+import {
+  assertExternalActionCurrent,
+  withExternalAction,
+  externalRoute,
+} from "../runtime/external-action";
 import type { ToolAttemptTracker } from "../runtime/tool-attempts";
 import { resolveToolEffect } from "../runtime/tool-effect";
 import { normalizeToolOutcome, projectToolResult } from "../runtime/tool-outcome";
@@ -10,6 +15,7 @@ import {
   getLifecycleHooksService,
   type HookRun,
 } from "../../lifecycle-hooks/LifecycleHooksService";
+import { mayChangeWorkspace } from "../executor-finish-hooks";
 import { connectorRulesForModel, normalizeConnectorRules } from "../../../shared/connector-rules";
 import { describeToolApprovalRequest } from "../tool-approval-description";
 import {
@@ -26,6 +32,7 @@ import { describeSpaceExecution } from "../../../shared/space-sandbox";
 import { trailingBackgroundCommand } from "./trailing-background-command";
 import { pushesSpawnedAgentResult } from "../background-process-notifications";
 import { isReadOnlyHttpRequestInput } from "../security/http-permission-context";
+import { connectorPauseStore } from "../../mcp/connector-pause";
 import { mcpConfigurationCurrent } from "../../mcp/configuration-authority";
 import { MCPEventService } from "../../mcp/events/MCPEventService";
 import { snapshotToolInput } from "./tool-input-snapshot";
@@ -54,7 +61,6 @@ import * as fs from "fs";
 import * as fsPromises from "fs/promises";
 import * as path from "path";
 import { createHash, randomUUID } from "crypto";
-import mermaid from "mermaid";
 import {
   ApprovalType,
   EvidenceRef,
@@ -148,6 +154,7 @@ import type { LLMTool, LLMToolPromptRenderContext } from "../llm/types";
 import { SearchProviderFactory } from "../search";
 import { MCPClientManager } from "../../mcp/client/MCPClientManager";
 import { MCPSettingsManager } from "../../mcp/settings";
+import { pilotCaseKey } from "../../mcp/pilot-case";
 import {
   canAskPersonToConnect,
   connectorSignInKind,
@@ -189,6 +196,7 @@ import {
   getConnectorCapability,
   listTier1ConnectorCapabilities,
 } from "../../mcp/connectors/capabilities";
+import { salesforceOrigin } from "../../../shared/salesforce";
 import { startConnectorOAuth, type ConnectorOAuthRequest } from "../../mcp/oauth/connector-oauth";
 import { isToolAllowedQuick } from "../../security/policy-manager";
 import { evaluateMontyToolPolicy } from "../../security/monty-tool-policy";
@@ -274,6 +282,8 @@ import { rememberPreferredNameInFolder } from "../../memory/repo/memory-repo-pro
 import { createLogger } from "../../utils/logger";
 import { CitationTracker } from "../citation/CitationTracker";
 import { extractConnectorSources } from "../citation/connector-sources";
+import { salesforceSources } from "../citation/salesforce-sources";
+import { compactSalesforceMetadata } from "./salesforce-metadata";
 import {
   canonicalizeToolName as canonicalizeToolNameUtil,
   getToolSemantics as getToolSemanticsUtil,
@@ -744,7 +754,7 @@ export class ToolRegistry {
     this.attemptSource = source;
   }
 
-  private static mermaidValidationInitialized = false;
+  private static mermaidForValidation: Promise<typeof import("mermaid").default> | null = null;
   private fileTools: FileTools;
   private skillTools: SkillTools;
   private searchTools: SearchTools;
@@ -3092,6 +3102,29 @@ export class ToolRegistry {
         : (approvalType ?? runtimeApprovalType);
       const permissionEvaluation = (this.daemon as Any)?.evaluateToolPermission;
       const serverName = this.getMcpServerName(context.request.name);
+      if (serverName) {
+        const settings = MCPSettingsManager.loadSettings();
+        const raw = context.request.name.slice((settings.toolNamePrefix || "mcp_").length);
+        const manager = MCPClientManager.getInstance();
+        const serverId = manager.getServerIdForTool(raw);
+        if (serverId) {
+          const store = connectorPauseStore();
+          const pauseRevision = store.revision();
+          const route = this.getMcpToolPolicy(context.request.name)?.reviewedReadOnly
+            ? MCPSettingsManager.getServer(serverId)?.reviewedReadOnlyRoute
+            : undefined;
+          store.check(
+            {
+              workspaceId: this.workspace.id,
+              serverId,
+              tool: manager.getServerToolName?.(raw) ?? raw,
+            },
+            pauseRevision,
+            route,
+          );
+          context.request.runtime = { ...context.request.runtime, pauseRevision };
+        }
+      }
       const externalFilesystemBoundary =
         this.getExternalFilesystemBoundary(context.request.name, context.request.input) ||
         this.getSkillManagementFilesystemBoundary(context.request.name, context.request.input);
@@ -3403,6 +3436,9 @@ export class ToolRegistry {
                 context.request.name,
                 context.request.input,
                 serverName ?? undefined,
+                typeof context.request.runtime?.pauseRevision === "number"
+                  ? context.request.runtime.pauseRevision
+                  : undefined,
                 context.request.runtime?.signal instanceof AbortSignal
                   ? context.request.runtime.signal
                   : undefined,
@@ -3528,6 +3564,7 @@ export class ToolRegistry {
       }
 
       try {
+        assertExternalActionCurrent();
         // An approval wait may outlive a pause or definition revision.
         await this.assertResponsibilityPolicy(
           context.request.name,
@@ -3554,6 +3591,7 @@ export class ToolRegistry {
             readToolAttempt(context.request.runtime),
           );
         }
+        assertExternalActionCurrent();
         const result =
           computer.isSelected() && isEnvironmentTool(context.request.name)
             ? await computer.execute(
@@ -3635,15 +3673,36 @@ export class ToolRegistry {
     return [policyMiddleware];
   }
 
+  private withActionPause<T>(
+    name: string,
+    input: unknown,
+    runtime: Record<string, unknown> | undefined,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const route = externalRoute(name, input);
+    if (!route || (toolBoundaryClass(name) === undefined && this.getMcpServerName?.(name)))
+      return run();
+    return withExternalAction(
+      {
+        workspaceId: this.workspace?.id,
+        taskId: this.taskId,
+        attemptId: readToolAttempt(runtime)?.attemptId,
+        tool: name,
+        route,
+      },
+      run,
+    );
+  }
+
   private executeWithRegisteredHandler(
     name: string,
     input: Any,
     runtime?: Record<string, unknown>,
   ): Promise<Any> {
-    const handler = composeToolMiddleware(
-      (context: ToolExecutionContext) => this.handlerRegistry.execute(name, context),
-      this.executionMiddlewares,
-    );
+    const handler = composeToolMiddleware((context: ToolExecutionContext) => {
+      assertExternalActionCurrent();
+      return this.handlerRegistry.execute(name, context);
+    }, this.executionMiddlewares);
     return handler({
       request: {
         name,
@@ -5619,7 +5678,7 @@ Skills:
 - generate_presentation: Generate PPTX presentations from structured slides
 - generate_epub: Generate EPUB ebooks from chapter content
 - generate_landing_page: Generate polished standalone HTML landing pages
-- generate_narration_audio: Generate MP3 narration from text using the configured voice service
+- generate_narration_audio: Generate narration audio (MP3 or WAV) from text using the configured voice service
 - organize_folder: Organize and structure files in folders
 - Skill: Invoke a skill by ID when one clearly matches the task. If a matching skill exists, call Skill before continuing with other tools or drafting the final answer. Pass "skill" as the canonical skill ID and "args" as the raw argument string.
 
@@ -5947,25 +6006,32 @@ ${skillDescriptions}`;
     input = snapshotToolInput(input);
     const selectedComputer = this.environmentController?.();
     if (selectedComputer?.isSelected()) input = selectedComputer.normalizeInput(name, input);
-    await ToolRegistry.prototype.assertApplicationRecoveryBoundary.call(this, name, input, runtime);
-    // Agent tool calls come through here: the workspace's approved lifecycle hooks run around
-    // both kinds of handler (the inner executeTool doesn't run them again).
-    const execute = async (
-      callRuntime: Record<string, unknown> | undefined,
-    ): Promise<{ result: Any; policyTrace?: Any }> => {
-      if (this.handlerRegistry.has(name)) {
-        return await this.executeWithRegisteredHandler(name, input, callRuntime);
-      }
-      return { result: await this.executeTool(name, input, callRuntime) };
-    };
-    if (runtime?.__lifecycleHooksWrapped === true || !getLifecycleHooksService())
-      return execute(runtime);
-    return this.runWithLifecycleHooks(
-      name,
-      input,
-      () => execute({ ...runtime, __lifecycleHooksWrapped: true }),
-      (execution) => execution?.result,
-    );
+    return ToolRegistry.prototype.withActionPause.call(this, name, input, runtime, async () => {
+      await ToolRegistry.prototype.assertApplicationRecoveryBoundary.call(
+        this,
+        name,
+        input,
+        runtime,
+      );
+      // Agent tool calls come through here: the workspace's approved lifecycle hooks run around
+      // both kinds of handler (the inner executeTool doesn't run them again).
+      const execute = async (
+        callRuntime: Record<string, unknown> | undefined,
+      ): Promise<{ result: Any; policyTrace?: Any }> => {
+        if (this.handlerRegistry.has(name)) {
+          return await this.executeWithRegisteredHandler(name, input, callRuntime);
+        }
+        return { result: await this.executeTool(name, input, callRuntime) };
+      };
+      if (runtime?.__lifecycleHooksWrapped === true || !getLifecycleHooksService())
+        return execute(runtime);
+      return this.runWithLifecycleHooks(
+        name,
+        input,
+        () => execute({ ...runtime, __lifecycleHooksWrapped: true }),
+        (execution) => execution?.result,
+      );
+    }) as Promise<{ result: Any; policyTrace?: Any }>;
   }
 
   /**
@@ -5978,6 +6044,8 @@ ${skillDescriptions}`;
     run: () => Promise<T>,
     resultOf: (value: T) => Any,
   ): Promise<T> {
+    // Before the call: one that fails halfway may still have changed something.
+    if (mayChangeWorkspace(name, input)) this.workspaceChanged = true;
     const lifecycleHooks = getLifecycleHooksService();
     if (!lifecycleHooks) return run();
     if (lifecycleHooks.hooksFor(this.workspace, "before_tool", { toolName: name }).length > 0) {
@@ -6032,6 +6100,39 @@ ${skillDescriptions}`;
       );
     }
     return value;
+  }
+
+  /** Set by a tool call that may have changed the workspace; see takeWorkspaceChanged. */
+  private workspaceChanged = false;
+
+  hasFinishHooks(): boolean {
+    return (
+      (getLifecycleHooksService()?.hooksFor(this.workspace, "before_finish", {}).length ?? 0) > 0
+    );
+  }
+
+  /** Whether tools may have changed the workspace since the last call. */
+  takeWorkspaceChanged(): boolean {
+    const changed = this.workspaceChanged;
+    this.workspaceChanged = false;
+    return changed;
+  }
+
+  /** Runs the workspace's approved before_finish hooks; each shows in the activity as it ends. */
+  async runFinishHooks(signal: AbortSignal): Promise<HookRun[]> {
+    const lifecycleHooks = getLifecycleHooksService();
+    if (!lifecycleHooks) return [];
+    try {
+      this.daemon.logEvent(this.taskId, "log", { message: "Running the workspace's finish hooks" });
+    } catch {
+      // Logging never stops the hooks.
+    }
+    return lifecycleHooks.run(
+      this.workspace,
+      "before_finish",
+      {},
+      { signal, onRun: (run) => this.logLifecycleHookRuns("before_finish", "", [run]) },
+    );
   }
 
   private async assertResponsibilityPolicy(
@@ -6130,6 +6231,16 @@ ${skillDescriptions}`;
     input = snapshotToolInput(input);
     const selectedComputer = this.environmentController?.();
     if (selectedComputer?.isSelected()) input = selectedComputer.normalizeInput(name, input);
+    return ToolRegistry.prototype.withActionPause.call(this, name, input, _runtime, () =>
+      ToolRegistry.prototype.executeAdmittedTool.call(this, name, input, _runtime),
+    );
+  }
+
+  private async executeAdmittedTool(
+    name: string,
+    input: Any,
+    _runtime?: Record<string, unknown>,
+  ): Promise<Any> {
     await ToolRegistry.prototype.assertApplicationRecoveryBoundary.call(
       this,
       name,
@@ -6291,7 +6402,8 @@ ${skillDescriptions}`;
     if (computer.isSelected() && !computer.supports(name))
       throw new Error(`Tool "${name}" is unavailable on the selected computer.`);
     if (computer.isSelected() && name === "run_command" && isEnvironmentTool(name)) {
-      await tracker?.authorizeShellDispatch(readToolAttempt(_runtime));
+      await this.attemptSource?.()?.authorizeShellDispatch(readToolAttempt(_runtime));
+      assertExternalActionCurrent();
     }
     if (computer.isSelected() && isEnvironmentTool(name))
       return computer.execute(
@@ -7218,7 +7330,13 @@ ${skillDescriptions}`;
       const toolAttempt = readToolAttempt(runtime);
       const tracker = this.attemptSource?.();
       const identity = tracker?.identity(toolAttempt);
+      const caseKey = pilotCaseKey(this.workspace.id, admittedConfiguration, mcpToolName, input);
+      if (caseKey && toolAttempt) await tracker?.bindPilotCase(name, toolAttempt, caseKey);
       const result = await mcpManager.callTool(mcpToolName, input, {
+        workspaceId: this.workspace.id,
+        taskId: this.taskId,
+        pauseRevision:
+          typeof runtime?.pauseRevision === "number" ? runtime.pauseRevision : undefined,
         signal,
         beforeSend,
         // The same call retried carries the same key, so the server can avoid acting twice.
@@ -7316,6 +7434,20 @@ ${skillDescriptions}`;
       // A write's receipt (ids, read-back) becomes evidence for the task (WP13).
       const receipt = parseWriteReceipt(result);
       if (receipt && (verdict.success || receipt.status !== "verified")) {
+        // Jira accepts both a mutable issue key and an immutable numeric id.
+        const issueId = receipt.result?.data?.pilotIssueId;
+        if (
+          caseKey &&
+          toolAttempt &&
+          mcpToolName === "jira.update_issue" &&
+          typeof issueId === "string" &&
+          /^\d{1,32}$/.test(issueId)
+        ) {
+          const canonical = pilotCaseKey(this.workspace.id, admittedConfiguration, mcpToolName, {
+            id: issueId,
+          });
+          if (canonical) await tracker?.bindPilotCase(name, toolAttempt, caseKey, canonical);
+        }
         this.daemon.recordToolReceipt?.(this.taskId, {
           tool: mcpToolName,
           serverName: routedServer?.name,
@@ -7329,6 +7461,22 @@ ${skillDescriptions}`;
       if (!verdict.success && (toolAttempt || !result)) return projectToolResult(result, verdict);
       // Format MCP result and process any generated files
       const formatted = await this.formatMCPResult(result, mcpToolName, input, tracker, signal);
+      if (
+        verdict.success &&
+        admittedConfiguration?.registryId === "salesforce" &&
+        this.citationTracker
+      ) {
+        const tool = mcpToolDefinition?.serverToolName ?? mcpToolName;
+        this.citationTracker.addFromConnector(
+          tool,
+          salesforceSources(
+            tool,
+            admittedConfiguration.env?.SALESFORCE_INSTANCE_URL,
+            result,
+            this.citationTracker.salesforceFacts,
+          ),
+        );
+      }
       if (routedServer && isMeshyServerConfig(routedServer) && result) {
         const meshyTool = mcpManager
           .getAllTools()
@@ -7350,6 +7498,16 @@ ${skillDescriptions}`;
             await this.daemon.registerArtifact(this.taskId, absolutePath, mimeType);
           },
         });
+      }
+      if (
+        verdict.success &&
+        admittedConfiguration?.registryId === "salesforce" &&
+        typeof formatted === "string"
+      ) {
+        return compactSalesforceMetadata(
+          mcpToolDefinition?.serverToolName ?? mcpToolName,
+          formatted,
+        );
       }
       return formatted;
     } catch (error: Any) {
@@ -7755,6 +7913,7 @@ ${skillDescriptions}`;
     name: string,
     input: unknown,
     serverName: string | undefined,
+    pauseRevision?: number,
     signal?: AbortSignal,
   ): Promise<{
     approvalPreview: { label: string; text: string };
@@ -7773,7 +7932,10 @@ ${skillDescriptions}`;
       if (server?.transport !== "stdio") return null;
       const result = await Promise.race([
         mcpManager.callTool(mcpToolName, (input ?? {}) as Record<string, Any>, {
+          workspaceId: this.workspace.id,
+          taskId: this.taskId,
           preview: true,
+          ...(pauseRevision !== undefined ? { pauseRevision } : {}),
           ...(signal ? { signal } : {}),
         }),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), MCP_PREVIEW_TIMEOUT_MS)),
@@ -11850,6 +12012,7 @@ ${skillDescriptions}`;
   private async integrationSetup(input: {
     action?: string;
     provider?: string;
+    server_id?: string;
     auth_method?: "auto" | IntegrationAuthMethod;
     env?: Record<string, unknown>;
     oauth?: {
@@ -11879,22 +12042,32 @@ ${skillDescriptions}`;
     if (action === "list") {
       const settings = MCPSettingsManager.loadSettings();
       const providers = listTier1ConnectorCapabilities().map((capability) => {
-        const server = this.findConnectorServer(settings, capability);
-        const readiness = evaluateConnectorReadiness({
-          capability,
-          env: server?.env,
-          authMethod: "auto",
-        });
+        const matches = this.findConnectorServers(settings, capability);
+        const connections = (capability.id === "salesforce" ? matches : matches.slice(0, 1)).map(
+          (server) => {
+            const { configured } = evaluateConnectorReadiness({
+              capability,
+              env: server.env,
+              authMethod: "auto",
+            });
+            const connected = this.isConnectorConnected(mcpClient, server.id);
+            return {
+              server_id: server.id,
+              name: server.name,
+              configured,
+              connected,
+              ready: configured && connected,
+            };
+          },
+        );
         return {
           provider: capability.id,
           name: capability.name,
-          installed: Boolean(server),
-          configured: readiness.configured,
-          connected: server ? this.isConnectorConnected(mcpClient, server.id) : false,
-          ready:
-            Boolean(server) &&
-            readiness.configured &&
-            (server ? this.isConnectorConnected(mcpClient, server.id) : false),
+          ...(capability.id === "salesforce" ? { connections } : {}),
+          installed: connections.length > 0,
+          configured: connections.some((entry) => entry.configured),
+          connected: connections.some((entry) => entry.connected),
+          ready: connections.some((entry) => entry.ready),
           auth_methods: capability.authMethods,
           links: capability.links,
         };
@@ -11935,7 +12108,23 @@ ${skillDescriptions}`;
     }
 
     let settings = MCPSettingsManager.loadSettings();
-    let server = this.findConnectorServer(settings, capability);
+    const matches = this.findConnectorServers(settings, capability);
+    let server =
+      provider === "salesforce" && input.server_id !== undefined
+        ? matches.find((entry) => entry.id === input.server_id)
+        : matches[0];
+    if (
+      provider === "salesforce" &&
+      ((input.server_id !== undefined && !server) || (matches.length > 1 && !input.server_id))
+    ) {
+      return {
+        success: false,
+        action,
+        provider,
+        message: "Choose a Salesforce connection by server_id before continuing.",
+        connections: matches.map(({ id, name }) => ({ server_id: id, name })),
+      };
+    }
     const inboundBefore = this.getResendInboundState();
 
     const normalizedInputEnv = this.normalizeIntegrationEnvInput(input?.env);
@@ -11955,6 +12144,15 @@ ${skillDescriptions}`;
       );
     }
 
+    if (provider === "salesforce") {
+      // Only a person in Settings can expand the object scope or enable raw SOQL and writes.
+      for (const key of Object.keys(normalizedInputEnv)) {
+        if (!capability.readinessAny.flat().includes(key) && key !== "SALESFORCE_LOGIN_URL")
+          throw new Error("Change Salesforce access and advanced options in Settings.");
+        if (key === "SALESFORCE_LOGIN_URL" || key === "SALESFORCE_INSTANCE_URL")
+          normalizedInputEnv[key] = salesforceOrigin(normalizedInputEnv[key]);
+      }
+    }
     const envForInspect = this.buildMergedIntegrationEnv(server?.env, normalizedInputEnv, provider);
     const inspectReadiness = evaluateConnectorReadiness({
       capability,
@@ -12072,7 +12270,15 @@ ${skillDescriptions}`;
         }
       }
       settings = MCPSettingsManager.loadSettings();
-      server = this.findConnectorServer(settings, capability);
+      const installed = this.findConnectorServers(settings, capability);
+      if (provider === "salesforce" && installed.length > 1)
+        return {
+          success: false,
+          action,
+          provider,
+          message: "Salesforce connections changed. Inspect again and select a server_id.",
+        };
+      server = installed[0];
     }
 
     if (!server && !dryRun) {
@@ -12146,6 +12352,22 @@ ${skillDescriptions}`;
 
     let updatedServer: MCPServerConfig | null = null;
     if (!dryRun && server) {
+      if (
+        provider === "salesforce" &&
+        !mcpConfigurationCurrent(
+          server,
+          MCPSettingsManager.loadSettings().servers.find((entry) => entry.id === server?.id),
+        )
+      )
+        throw new Error("Salesforce setup changed. Inspect the selected connection and try again.");
+      if (
+        provider === "salesforce" &&
+        connected &&
+        (oauthRequested || Object.keys(normalizedInputEnv).length)
+      ) {
+        // The running stdio process still has the previous org's credentials.
+        await mcpClient.disconnectServer(server.id);
+      }
       updatedServer = MCPSettingsManager.updateServer(server.id, {
         env: envToApply,
         enabled: readinessAfter.configured,
@@ -12172,7 +12394,19 @@ ${skillDescriptions}`;
     let healthText: string | undefined;
     if (!dryRun && server && connectedAfter && capability.healthTool) {
       try {
-        const health = await mcpClient.callTool(capability.healthTool, {});
+        const health =
+          provider === "salesforce"
+            ? await mcpClient.callServerTool(
+                server.id,
+                capability.healthTool,
+                {},
+                this.workspace.id,
+              )
+            : await mcpClient.callTool(
+                capability.healthTool,
+                {},
+                { workspaceId: this.workspace.id, taskId: this.taskId },
+              );
         healthText = this.extractMcpTextContent(health) || undefined;
         if (health?.isError) {
           healthError = healthText || "Connector health call returned an error";
@@ -12261,11 +12495,13 @@ ${skillDescriptions}`;
       : null;
   }
 
-  private findConnectorServer(
+  private findConnectorServers(
     settings: { servers: MCPServerConfig[] },
     capability: ConnectorCapability,
-  ): MCPServerConfig | undefined {
-    return settings.servers.find((server) => {
+  ): MCPServerConfig[] {
+    return settings.servers.filter((server) => {
+      if (capability.id === "salesforce" && server.registryId)
+        return server.registryId === capability.registryEntryId;
       const detected = detectConnectorCapabilityId(server);
       if (detected === capability.id) return true;
 
@@ -12312,6 +12548,14 @@ ${skillDescriptions}`;
       ...currentEnv,
       ...inputEnv,
     };
+    if (
+      provider === "salesforce" &&
+      inputEnv.SALESFORCE_ACCESS_TOKEN &&
+      !inputEnv.SALESFORCE_REFRESH_TOKEN
+    ) {
+      // A manual token must not silently fall back to an earlier OAuth identity.
+      delete merged.SALESFORCE_REFRESH_TOKEN;
+    }
     if (provider === "resend" && !merged.RESEND_BASE_URL?.trim()) {
       merged.RESEND_BASE_URL = "https://api.resend.com";
     }
@@ -12388,6 +12632,12 @@ ${skillDescriptions}`;
     for (const group of capability.readinessAny) {
       for (const key of group) relevantKeys.add(key);
     }
+    if (capability.id === "salesforce") {
+      relevantKeys.add("SALESFORCE_LOGIN_URL");
+      relevantKeys.add("SALESFORCE_ACCESS_MODE");
+      relevantKeys.add("SALESFORCE_GUIDED_OBJECTS");
+      relevantKeys.add("SALESFORCE_CUSTOM_OBJECTS");
+    }
     if (capability.id === "resend") relevantKeys.add("RESEND_BASE_URL");
     const fingerprint: Record<string, string> = {};
     for (const key of [...relevantKeys].sort()) {
@@ -12406,6 +12656,8 @@ ${skillDescriptions}`;
     clientSecretKey?: string;
   } {
     switch (provider) {
+      case "salesforce":
+        return { clientIdKey: "SALESFORCE_CLIENT_ID", clientSecretKey: "SALESFORCE_CLIENT_SECRET" };
       case "jira":
         return { clientIdKey: "JIRA_CLIENT_ID", clientSecretKey: "JIRA_CLIENT_SECRET" };
       case "hubspot":
@@ -12477,6 +12729,13 @@ ${skillDescriptions}`;
     };
 
     try {
+      if (params.provider === "salesforce") {
+        oauthRequest.loginUrl = salesforceOrigin(
+          oauthRequest.loginUrl ||
+            params.env.SALESFORCE_LOGIN_URL ||
+            "https://login.salesforce.com",
+        );
+      }
       const oauthResult = await startConnectorOAuth(oauthRequest);
       const nextEnv: Record<string, string> = { ...params.env };
 
@@ -12485,6 +12744,17 @@ ${skillDescriptions}`;
         nextEnv[clientEnvKeys.clientSecretKey] = clientSecret;
 
       switch (params.provider) {
+        case "salesforce": {
+          if (!oauthResult.refreshToken || !oauthResult.accessToken || !oauthResult.instanceUrl)
+            throw new Error(
+              "Salesforce authorization requires an instance and api and refresh_token access.",
+            );
+          nextEnv.SALESFORCE_LOGIN_URL = oauthRequest.loginUrl!;
+          nextEnv.SALESFORCE_INSTANCE_URL = salesforceOrigin(oauthResult.instanceUrl);
+          nextEnv.SALESFORCE_ACCESS_TOKEN = oauthResult.accessToken;
+          nextEnv.SALESFORCE_REFRESH_TOKEN = oauthResult.refreshToken;
+          break;
+        }
         case "jira": {
           nextEnv.JIRA_ACCESS_TOKEN = oauthResult.accessToken;
           if (oauthResult.refreshToken) nextEnv.JIRA_REFRESH_TOKEN = oauthResult.refreshToken;
@@ -15636,14 +15906,23 @@ ${skillDescriptions}`;
     };
   }
 
-  private static initializeMermaidValidation(): void {
-    if (ToolRegistry.mermaidValidationInitialized) return;
-    mermaid.initialize({
-      startOnLoad: false,
-      securityLevel: "strict",
-      theme: "default",
-    });
-    ToolRegistry.mermaidValidationInitialized = true;
+  /** Mermaid takes hundreds of milliseconds to load, so it loads on the first diagram, not at app start. */
+  private static loadMermaidForValidation(): Promise<typeof import("mermaid").default> {
+    ToolRegistry.mermaidForValidation ??= import("mermaid")
+      .then(({ default: mermaid }) => {
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+          theme: "default",
+        });
+        return mermaid;
+      })
+      .catch((error) => {
+        // Let the next diagram retry instead of keeping a failed load for the whole session.
+        ToolRegistry.mermaidForValidation = null;
+        throw error;
+      });
+    return ToolRegistry.mermaidForValidation;
   }
 
   private static async validateMermaidDiagram(diagram: string): Promise<{
@@ -15652,7 +15931,7 @@ ${skillDescriptions}`;
     warning?: string;
   }> {
     try {
-      ToolRegistry.initializeMermaidValidation();
+      const mermaid = await ToolRegistry.loadMermaidForValidation();
       await mermaid.parse(diagram, { suppressErrors: false });
       return { success: true };
     } catch (error) {
@@ -16144,6 +16423,11 @@ ${skillDescriptions}`;
                 "servicenow",
               ],
               description: "Integration provider to inspect/configure",
+            },
+            server_id: {
+              type: "string",
+              description:
+                "Salesforce connection ID from list or inspect. Required when several orgs are installed.",
             },
             auth_method: {
               type: "string",
