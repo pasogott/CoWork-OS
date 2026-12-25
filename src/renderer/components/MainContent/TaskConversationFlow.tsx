@@ -73,6 +73,7 @@ import {
   parseAgentMessageProtocolResult,
 } from "../../utils/agent-message-receipt";
 import { getEffectiveTaskEventType } from "../../utils/task-event-compat";
+import { findLatestActivityEvent } from "../../utils/task-event-visibility";
 import {
   markRendererPerfEvent,
   markRendererStartup,
@@ -133,6 +134,7 @@ import {
   applyTurnDisclosures,
   collectTurnWorkStats,
   getTaskFeedRowEvent,
+  getTaskFeedRowSpacing,
   assignTimelineRef,
   captureTaskFeedReadingAnchor,
   collectInlineRunCommandSessionIds,
@@ -141,6 +143,7 @@ import {
   getAutoScrollTargetTop,
   getBootstrapProgressTitle,
   getCommandOutputSessionsRevision,
+  getMidTurnReplyEventIds,
   getStepMessageEventIds,
   getTaskFeedReadingAnchorDrift,
   getTaskFeedRowVisiblePerfEventId,
@@ -231,6 +234,7 @@ function VirtualizedTaskFeedRow({
   itemKey,
   offsetTop,
   estimatedHeight,
+  spacing,
   onHeightChange,
   visiblePerfEventId,
   visibilityEnabled,
@@ -239,6 +243,7 @@ function VirtualizedTaskFeedRow({
   itemKey: string;
   offsetTop: number;
   estimatedHeight: number;
+  spacing: number;
   onHeightChange: (itemKey: string, height: number) => void;
   visiblePerfEventId: string | null;
   visibilityEnabled: boolean;
@@ -308,18 +313,44 @@ function VirtualizedTaskFeedRow({
         minHeight: estimatedHeight,
       }}
     >
-      <div ref={rowRef}>{children}</div>
+      <div ref={rowRef} className="task-feed-row-body" style={{ paddingTop: spacing }}>
+        {children}
+      </div>
     </div>
+  );
+}
+
+/** Tools whose row names a file, a pattern or a command: text to show as it is, not Markdown. */
+const PLAIN_TEXT_TITLE_TOOLS: ReadonlySet<string> = new Set([
+  "run_command",
+  "read_file",
+  "read_files",
+  "write_file",
+  "edit_file",
+  "list_directory",
+  "glob",
+  "grep",
+  "search_files",
+]);
+
+/** As Markdown, "Read job.sh" would link to a website and "*.py" would turn italic. */
+function hasPlainTextTitle(event: TaskEvent): boolean {
+  const type = getEffectiveTaskEventType(event);
+  return (
+    (type === "tool_call" || type === "tool_result") &&
+    PLAIN_TEXT_TITLE_TOOLS.has(String(event.payload?.tool ?? ""))
   );
 }
 
 function MeasuredTaskFeedRow({
   itemKey,
+  spacing,
   visiblePerfEventId,
   enabled,
   children,
 }: {
   itemKey: string;
+  spacing: number;
   visiblePerfEventId: string | null;
   enabled: boolean;
   children: React.ReactNode;
@@ -365,7 +396,7 @@ function MeasuredTaskFeedRow({
   }, [enabled, visiblePerfEventId]);
 
   return (
-    <div ref={rowRef} data-task-feed-row={itemKey}>
+    <div ref={rowRef} data-task-feed-row={itemKey} style={{ paddingTop: spacing }}>
       {children}
     </div>
   );
@@ -402,6 +433,7 @@ const TaskConversationRenderedRows = memo(
     mainBodyRef,
     timelineRef,
     getRenderedFeedRow,
+    receiptEventIds,
     newActivityCount = 0,
     onNewActivityCountChange,
   }: {
@@ -430,6 +462,8 @@ const TaskConversationRenderedRows = memo(
     mainBodyRef: React.RefObject<HTMLDivElement | null>;
     timelineRef: React.RefObject<HTMLDivElement | null>;
     getRenderedFeedRow: (row: TaskFeedRow) => React.ReactNode;
+    /** Answers drawn as a one-line receipt; they are spaced like activity, not like prose. */
+    receiptEventIds: ReadonlyMap<string, unknown>;
     newActivityCount?: number;
     onNewActivityCountChange?: React.Dispatch<React.SetStateAction<number>>;
   }) {
@@ -455,6 +489,12 @@ const TaskConversationRenderedRows = memo(
     );
 
     const renderableFeedRows = useMemo(() => visibleFeedRows, [visibleFeedRows]);
+    // The space above each row is part of the row, so a long, virtualized feed (whose rows are
+    // placed by their measured height) is spaced exactly like a short one.
+    const feedRowSpacing = useMemo(
+      () => getTaskFeedRowSpacing(renderableFeedRows, receiptEventIds),
+      [receiptEventIds, renderableFeedRows],
+    );
     const handleLoadMoreTimelineHistory = useCallback(
       (options?: { loadAll?: boolean }) => {
         // Older pages are only fetched while the user is inspecting the transcript. The
@@ -647,7 +687,8 @@ const TaskConversationRenderedRows = memo(
     } = useVirtualList({
       items: renderableFeedRows,
       containerRef: mainBodyRef as React.RefObject<HTMLElement | null>,
-      getItemHeight: (row) => feedRowHeights.get(row.key) ?? row.estimatedHeight,
+      getItemHeight: (row) =>
+        feedRowHeights.get(row.key) ?? row.estimatedHeight + (feedRowSpacing.get(row.key) ?? 0),
       estimatedItemHeight: 160,
       // Rows are measured as they mount; a wider overscan measures them before they scroll
       // into view, so scrolling up through rows the reader has not seen yet stays steady.
@@ -1114,16 +1155,19 @@ const TaskConversationRenderedRows = memo(
             expanded={false}
           />
         ) : !useVirtualizedFeed ? (
-          renderedFeedRows.map((row) => (
-            <MeasuredTaskFeedRow
-              key={row.key}
-              itemKey={row.key}
-              visiblePerfEventId={getTaskFeedRowVisiblePerfEventId(row)}
-              enabled={Boolean(rendererPerfLoggingEnabled)}
-            >
-              {renderedFeedNodeByKey.get(row.key) ?? null}
-            </MeasuredTaskFeedRow>
-          ))
+          <div className="task-feed-rows">
+            {renderedFeedRows.map((row) => (
+              <MeasuredTaskFeedRow
+                key={row.key}
+                itemKey={row.key}
+                spacing={feedRowSpacing.get(row.key) ?? 0}
+                visiblePerfEventId={getTaskFeedRowVisiblePerfEventId(row)}
+                enabled={Boolean(rendererPerfLoggingEnabled)}
+              >
+                {renderedFeedNodeByKey.get(row.key) ?? null}
+              </MeasuredTaskFeedRow>
+            ))}
+          </div>
         ) : (
           <div
             ref={virtualFeedListRef}
@@ -1135,6 +1179,7 @@ const TaskConversationRenderedRows = memo(
                 itemKey={virtualRow.item.key}
                 offsetTop={virtualRow.offsetTop}
                 estimatedHeight={virtualRow.height}
+                spacing={feedRowSpacing.get(virtualRow.item.key) ?? 0}
                 onHeightChange={handleFeedRowHeightChange}
                 visiblePerfEventId={getTaskFeedRowVisiblePerfEventId(virtualRow.item)}
                 visibilityEnabled={Boolean(rendererPerfLoggingEnabled)}
@@ -1174,6 +1219,7 @@ const TaskConversationRenderedRows = memo(
     prev.mainBodyRef === next.mainBodyRef &&
     prev.timelineRef === next.timelineRef &&
     prev.getRenderedFeedRow === next.getRenderedFeedRow &&
+    prev.receiptEventIds === next.receiptEventIds &&
     getTaskFeedRowsSignature(prev.visibleFeedRows) ===
       getTaskFeedRowsSignature(next.visibleFeedRows),
 );
@@ -1244,7 +1290,7 @@ interface TaskConversationFlowProps {
   setRejectMenuOpenFor: React.Dispatch<React.SetStateAction<string | null>>;
   setStepFeedbackOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setStepFeedbackText: React.Dispatch<React.SetStateAction<string>>;
-  setViewerFilePath: React.Dispatch<React.SetStateAction<string | null>>;
+  openGeneratedOutput: (path: string, galleryPaths?: string[]) => void;
   formatTime: (timestamp: number) => string;
   shouldRenderTimelineEventInStepFeed: (event: TaskEvent) => boolean;
   toolCallPairing: {
@@ -1360,7 +1406,7 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
   const setRejectMenuOpenFor = props.setRejectMenuOpenFor;
   const setStepFeedbackOpen = props.setStepFeedbackOpen;
   const setStepFeedbackText = props.setStepFeedbackText;
-  const setViewerFilePath = props.setViewerFilePath;
+  const openGeneratedOutput = props.openGeneratedOutput;
   const formatTime = props.formatTime;
   const shouldRenderTimelineEventInStepFeedProp = props.shouldRenderTimelineEventInStepFeed;
   const toolCallPairing = props.toolCallPairing;
@@ -1395,19 +1441,45 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
   const timelineRef = props.timelineRef;
   const toggleEventExpanded = props.toggleEventExpanded;
   const verboseSteps = props.verboseSteps;
-  // An answered approval draws as a one-line receipt in place of its "You chose" answer. In
-  // the compact transcript the rows the receipt stands in for (the "choose below" prompt and
-  // the outcome row) fold away; verbose and replay views keep every event.
+  // An answered approval draws as a one-line receipt in place of its "You chose" answer, and
+  // the rows it stands in for (the "choose below" prompt, the card and the outcome row) fold
+  // away. Replay keeps every event, since it shows the card before it is answered.
   const approvalReceipts = useMemo(() => deriveApprovalReceipts(events), [events]);
   // An answered question card draws as its questions and answers, and folds its rows likewise.
   const questionAnswers = useMemo(() => deriveQuestionAnswers(events), [events]);
   const foldedAnsweredEventIds = useMemo<ReadonlySet<string>>(
     () =>
-      verboseSteps || isReplayMode
+      isReplayMode
         ? NO_FOLDED_EVENT_IDS
         : new Set([...approvalReceipts.foldedEventIds, ...questionAnswers.foldedEventIds]),
-    [approvalReceipts, isReplayMode, questionAnswers, verboseSteps],
+    [approvalReceipts, isReplayMode, questionAnswers],
   );
+  const finishedStepIds = useMemo<ReadonlySet<string>>(
+    () =>
+      new Set(
+        events
+          .filter((event: TaskEvent) => getEffectiveTaskEventType(event) === "step_completed")
+          .map((event: TaskEvent) => getTimelineEventStepId(event) ?? "")
+          .filter(Boolean),
+      ),
+    [events],
+  );
+  // The plan step under way. Its row keeps its running mark while its own work is listed below.
+  const runningStepId = useMemo<string | undefined>(() => {
+    if (!isTaskWorking) return undefined;
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index] as TaskEvent;
+      if (getEffectiveTaskEventType(event) !== "step_started") continue;
+      if (!isPlanStepLifecycleEvent(event)) continue;
+      const stepId = getTimelineEventStepId(event);
+      return stepId && !finishedStepIds.has(stepId) ? stepId : undefined;
+    }
+    return undefined;
+  }, [events, finishedStepIds, isTaskWorking]);
+  const isRunningStepEvent = (event: TaskEvent) =>
+    runningStepId !== undefined &&
+    isPlanStepLifecycleEvent(event) &&
+    getTimelineEventStepId(event) === runningStepId;
   const shouldRenderTimelineEventInStepFeed = useCallback(
     (event: TaskEvent) =>
       !foldedAnsweredEventIds.has(event.id) && shouldRenderTimelineEventInStepFeedProp(event),
@@ -1479,6 +1551,16 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
         ) {
           continue;
         }
+        // A command that waited for approval is listed once, where it ran.
+        const lanes: Array<{ toolUseId?: string }> =
+          parallelGroupsByAnchorEventId.get(event.id)?.lanes ?? [];
+        if (
+          !isReplayMode &&
+          lanes.length > 0 &&
+          lanes.every((lane) => approvalReceipts.askedToolUseIds.has(lane.toolUseId ?? ""))
+        ) {
+          continue;
+        }
         if (
           !parallelGroupsByAnchorEventId.has(event.id) &&
           !shouldRenderTimelineEventInStepFeed(event)
@@ -1488,8 +1570,14 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
         renderableRawIndices.push(ri);
       }
 
-      const renderableCount = renderableRawIndices.length;
       const renderableEvents = renderableRawIndices.map((ri) => blockEvents[ri] as TaskEvent);
+      // Stage markers ("Adjusting the plan") only mean something next to the work they head.
+      const onlyStageMarkers = renderableEvents.every(
+        (event) =>
+          !parallelGroupsByAnchorEventId.has(event.id) &&
+          (event.type === "timeline_group_started" || event.type === "timeline_group_finished"),
+      );
+      const renderableCount = onlyStageMarkers ? 0 : renderableRawIndices.length;
       const visibleBlockEvents = renderableRawIndices.map((ri) => blockEvents[ri] as TaskEvent);
       const visibleBlockEventIndices = renderableRawIndices.map(
         (ri) => blockEventIndices[ri] as number,
@@ -1509,7 +1597,9 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
       };
     },
     [
+      approvalReceipts,
       commandOutputSessionsByInsertIndex,
+      isReplayMode,
       parallelGroupsByAnchorEventId,
       shouldRenderTimelineEventInStepFeed,
       suppressedParallelEventIds,
@@ -2011,8 +2101,17 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
   // user acts on, so it gets no copy/feedback row; the row's reserved height only
   // pushed the next step away.
   const stepMessageEventIds = useMemo(
-    () => getStepMessageEventIds(timelineItems, isTaskWorking),
-    [timelineItems, isTaskWorking],
+    () =>
+      getStepMessageEventIds(timelineItems, isTaskWorking, {
+        foldedEventIds: foldedAnsweredEventIds,
+        receiptEventIds: approvalReceipts.receiptByEventId,
+      }),
+    [approvalReceipts, foldedAnsweredEventIds, timelineItems, isTaskWorking],
+  );
+
+  const midTurnReplyEventIds = useMemo(
+    () => getMidTurnReplyEventIds(timelineItems),
+    [timelineItems],
   );
 
   const conversationFlow = useMemo(
@@ -2026,6 +2125,30 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
               changeKey === FIRST_TURN_KEY && hasMoreTimelineHistory
                 ? undefined
                 : turnChangeSets.get(changeKey);
+            // Whether the next line is the approved command's own row, so the receipt need not
+            // name it. In the compact transcript that row can come from the block that follows.
+            const isApprovedCommandListedNext = (
+              event: TaskEvent,
+              timelineIndex: number,
+            ): boolean => {
+              const command = approvalReceipts.receiptByEventId.get(event.id)?.preview?.text.trim();
+              if (!command) return false;
+              const item = timelineItems[timelineIndex];
+              const sessions: CommandOutputSession[] =
+                item && "eventIndex" in item
+                  ? [...(commandOutputSessionsByInsertIndex.get(item.eventIndex) ?? [])]
+                  : [];
+              const next = timelineItems[timelineIndex + 1];
+              if (sessions.length === 0 && next?.kind === "action_block") {
+                const block = getActionBlockRenderState(
+                  next.events as TaskEvent[],
+                  next.eventIndices,
+                  next.blockId,
+                );
+                if (block.renderableCount === 0) sessions.push(...block.commandOutputsForBlock);
+              }
+              return sessions[0]?.command.trim() === command;
+            };
             const getRowRenderSignature = (row: TaskFeedRow): string => {
               if (row.kind === "history-control") {
                 return row.revision;
@@ -2069,7 +2192,12 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                     const isLastAssistant = isLastAssistantMessageEvent(event, lastAssistantMessage)
                       ? 1
                       : 0;
-                    return `${event.id}:${getTaskEventPayloadRenderSignature(event)}:${disclosure}:${parallel}:${suppressed}:${isLastAssistant}`;
+                    const stepDone = finishedStepIds.has(getTimelineEventStepId(event) ?? "")
+                      ? 1
+                      : 0;
+                    const running = isRunningStepEvent(event) ? 1 : 0;
+                    const folded = foldedAnsweredEventIds.has(event.id) ? 1 : 0;
+                    return `${event.id}:${getTaskEventPayloadRenderSignature(event)}:${disclosure}:${parallel}:${suppressed}:${isLastAssistant}:${stepDone}:${running}:${folded}`;
                   })
                   .join("|");
                 return [
@@ -2083,6 +2211,7 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                   isTaskWorking ? 1 : 0,
                   isReplayMode ? 1 : 0,
                   verboseSteps ? 1 : 0,
+                  approvalReceipts.askedToolUseIds.size,
                   visibleEventState,
                 ].join(":");
               }
@@ -2096,6 +2225,7 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                 messageFeedbackMap.get(event.id) ?? "none",
                 lastAssistantMessage?.id === event.id ? 1 : 0,
                 stepMessageEventIds.has(event.id) ? 1 : 0,
+                midTurnReplyEventIds.has(event.id) ? 1 : 0,
                 stepFeedbackOpen ? 1 : 0,
                 stepFeedbackSending ? 1 : 0,
                 stepFeedbackText,
@@ -2116,7 +2246,11 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                   : "",
                 parallelGroupsByAnchorEventId.has(event.id) ? 1 : 0,
                 suppressedParallelEventIds.has(event.id) ? 1 : 0,
+                timelineIndex < timelineItems.length - 1 ? 1 : 0,
+                finishedStepIds.has(getTimelineEventStepId(event) ?? "") ? 1 : 0,
+                isRunningStepEvent(event) ? 1 : 0,
                 getApprovalReceiptSignature(approvalReceipts.receiptByEventId.get(event.id)),
+                isApprovedCommandListedNext(event, timelineIndex) ? 1 : 0,
                 getQuestionAnswersSignature(questionAnswers.answersByEventId.get(event.id)),
                 // A folded run of agent messages redraws when it opens or any message changes.
                 item.foldedAgentMessages
@@ -2194,7 +2328,7 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                     workspacePath={workspace.path}
                     expanded={expandedArtifactStacks.has(row.key)}
                     onExpand={() => expandArtifactStack(row.key)}
-                    onOpenViewer={setViewerFilePath}
+                    onOpenViewer={openGeneratedOutput}
                   />
                 );
               }
@@ -2411,7 +2545,7 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                   commandOutputSessionsByInsertIndex,
                   isEventExpanded,
                 });
-                const lastVisibleBlockEvent = visibleBlockEvents[visibleBlockEvents.length - 1];
+                const lastVisibleBlockEvent = findLatestActivityEvent(visibleBlockEvents);
                 const lastVisibleRenderEvent = lastVisibleBlockEvent
                   ? (toolCallPairing.completions.get(lastVisibleBlockEvent.id) ??
                     lastVisibleBlockEvent)
@@ -2430,9 +2564,20 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                       },
                     )
                   : undefined;
-                const lastStepLabel =
-                  projectedActivityGroup?.latestActivityLabel ||
-                  (typeof lastStepLabelRaw === "string" ? lastStepLabelRaw : undefined);
+                // A finished verbose row already says what was done ("Ran 1 command"); only a row
+                // that counts plan steps ("4 steps") needs the last step named beside it.
+                const showsLatestActivity =
+                  !verboseSteps ||
+                  isActive ||
+                  Boolean(
+                    toolCallCount === 0 &&
+                    lastVisibleBlockEvent &&
+                    isPlanStepLifecycleEvent(lastVisibleBlockEvent),
+                  );
+                const lastStepLabel = showsLatestActivity
+                  ? projectedActivityGroup?.latestActivityLabel ||
+                    (typeof lastStepLabelRaw === "string" ? lastStepLabelRaw : undefined)
+                  : undefined;
                 const isFinishedActionBlockTask =
                   task.status === "completed" ||
                   task.status === "failed" ||
@@ -2735,7 +2880,8 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                             <Fragment key={event.id || `event-${eventIndex}`}>
                               <StepFeed
                                 title={
-                                  typeof eventTitle === "string" ? (
+                                  typeof eventTitle === "string" &&
+                                  !hasPlainTextTitle(renderEvent) ? (
                                     <DeferredMarkdown components={eventTitleMarkdownComponents}>
                                       {normalizeTimelineTitleMarkdownForDisplay(eventTitle)}
                                     </DeferredMarkdown>
@@ -2753,6 +2899,10 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                                 hideTime
                                 indicator={resolveTimelineIndicator(renderEvent, {
                                   isTaskCompleted: !isTaskWorking,
+                                  isPast: (!isActive || !isLastChild) && !isRunningStepEvent(event),
+                                  isStepDone: finishedStepIds.has(
+                                    getTimelineEventStepId(event) ?? "",
+                                  ),
                                 })}
                                 showConnectorAbove={showChildConnectorAbove}
                                 showConnectorBelow={showChildConnectorBelow}
@@ -3032,6 +3182,17 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                     </Fragment>
                   );
                 }
+                const userMessageActions = (
+                  <div className="message-actions">
+                    <MessageCopyButton text={messageText} />
+                    {event.id && task?.id && !isBotConversation && (
+                      <TurnBookmarkButton
+                        active={turnBookmarks.isBookmarked(event.id)}
+                        onToggle={() => turnBookmarks.toggle(event.id, messageText)}
+                      />
+                    )}
+                  </div>
+                );
                 return (
                   <Fragment key={event.id || `event-${item.eventIndex}`}>
                     <div className="chat-message user-message">
@@ -3055,47 +3216,53 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                         onOpenViewer={openFileInPanel}
                       />
                       {quotedAssistantMessage?.message ? (
-                        <div className="quoted-follow-up-shell">
-                          <div className="quoted-follow-up-context">
-                            <span className="quoted-follow-up-context-icon">↪</span>
-                            <span className="quoted-follow-up-context-text">
-                              {summarizeQuotedAssistantMessage(quotedAssistantMessage.message, 520)}
-                            </span>
-                          </div>
-                          <div className="quoted-follow-up-reply markdown-content">
-                            <UserMessageText
-                              text={messageText}
-                              integrationMentions={messageIntegrationMentions}
-                              markdownComponents={markdownComponents}
-                            />
-                          </div>
-                          {nonImageAttachmentNames.length > 0 && (
-                            <div className="bubble-attachments quoted-follow-up-attachments">
-                              {nonImageAttachmentNames.map((name, i) => (
-                                <span className="bubble-attachment-chip" key={i}>
-                                  <svg
-                                    width="12"
-                                    height="12"
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    strokeWidth="2"
-                                  >
-                                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                                    <path d="M14 2v6h6" />
-                                  </svg>
-                                  <TruncatedText
-                                    className="bubble-attachment-name"
-                                    mode="middle"
-                                    text={name}
-                                  />
-                                </span>
-                              ))}
+                        <div className="user-message-line">
+                          <div className="quoted-follow-up-shell">
+                            <div className="quoted-follow-up-context">
+                              <span className="quoted-follow-up-context-icon">↪</span>
+                              <span className="quoted-follow-up-context-text">
+                                {summarizeQuotedAssistantMessage(
+                                  quotedAssistantMessage.message,
+                                  520,
+                                )}
+                              </span>
                             </div>
-                          )}
+                            <div className="quoted-follow-up-reply markdown-content">
+                              <UserMessageText
+                                text={messageText}
+                                integrationMentions={messageIntegrationMentions}
+                                markdownComponents={markdownComponents}
+                              />
+                            </div>
+                            {nonImageAttachmentNames.length > 0 && (
+                              <div className="bubble-attachments quoted-follow-up-attachments">
+                                {nonImageAttachmentNames.map((name, i) => (
+                                  <span className="bubble-attachment-chip" key={i}>
+                                    <svg
+                                      width="12"
+                                      height="12"
+                                      viewBox="0 0 24 24"
+                                      fill="none"
+                                      stroke="currentColor"
+                                      strokeWidth="2"
+                                    >
+                                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                                      <path d="M14 2v6h6" />
+                                    </svg>
+                                    <TruncatedText
+                                      className="bubble-attachment-name"
+                                      mode="middle"
+                                      text={name}
+                                    />
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                          {userMessageActions}
                         </div>
                       ) : (
-                        <CollapsibleUserBubble>
+                        <CollapsibleUserBubble actions={userMessageActions}>
                           <UserMessageText
                             text={messageText}
                             integrationMentions={messageIntegrationMentions}
@@ -3127,13 +3294,6 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                           )}
                         </CollapsibleUserBubble>
                       )}
-                      <MessageCopyButton text={messageText} />
-                      {event.id && task?.id && !isBotConversation && (
-                        <TurnBookmarkButton
-                          active={turnBookmarks.isBookmarked(event.id)}
-                          onToggle={() => turnBookmarks.toggle(event.id, messageText)}
-                        />
-                      )}
                     </div>
                     {renderCommandOutputs(commandOutputsAfterEvent)}
                   </Fragment>
@@ -3154,7 +3314,10 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                   return (
                     <Fragment key={event.id || `event-${item.eventIndex}`}>
                       <div className="chat-message assistant-message">
-                        <ApprovalReceiptLine receipt={approvalReceipt} />
+                        <ApprovalReceiptLine
+                          receipt={approvalReceipt}
+                          subjectShownBelow={isApprovedCommandListedNext(event, timelineIndex)}
+                        />
                       </div>
                       {renderCommandOutputs(commandOutputsAfterEvent)}
                     </Fragment>
@@ -3348,7 +3511,9 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                           )}
                           {/* Icon-only actions; reply to a passage by selecting it (SelectionReplyPopover). */}
                           {!isStepMessage && (
-                            <div className="message-actions">
+                            <div
+                              className={`message-actions${midTurnReplyEventIds.has(event.id) ? " floating" : ""}`}
+                            >
                               {isNewestVersion && versionRoot && (
                                 <ReplyVersionSwitcher
                                   index={shownVersion}
@@ -3686,7 +3851,7 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                 <Fragment key={event.id || `event-${item.eventIndex}`}>
                   <StepFeed
                     title={
-                      typeof eventTitle === "string" ? (
+                      typeof eventTitle === "string" && !hasPlainTextTitle(renderEvent2) ? (
                         <DeferredMarkdown components={eventTitleMarkdownComponents}>
                           {normalizeTimelineTitleMarkdownForDisplay(eventTitle)}
                         </DeferredMarkdown>
@@ -3701,6 +3866,9 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                     hideTime
                     indicator={resolveTimelineIndicator(renderEvent2, {
                       isTaskCompleted: !isTaskWorking,
+                      isPast:
+                        timelineIndex < timelineItems.length - 1 && !isRunningStepEvent(event),
+                      isStepDone: finishedStepIds.has(getTimelineEventStepId(event) ?? ""),
                     })}
                     showConnectorAbove={showConnectorAbove}
                     showConnectorBelow={showConnectorBelow}
@@ -3789,6 +3957,7 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                 mainBodyRef={mainBodyRef}
                 timelineRef={timelineRef}
                 getRenderedFeedRow={getRenderedFeedRow}
+                receiptEventIds={approvalReceipts.receiptByEventId}
                 newActivityCount={newActivityCount}
                 onNewActivityCountChange={onNewActivityCountChange}
               />
@@ -3849,7 +4018,7 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
       renderCommandOutputs,
       setStepFeedbackOpen,
       setStepFeedbackText,
-      setViewerFilePath,
+      openGeneratedOutput,
       openFileInPanel,
       stepFeedbackOpen,
       stepFeedbackSending,
@@ -3865,6 +4034,7 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
       lastActionBlockTimelineIndex,
       lastAssistantMessage,
       stepMessageEventIds,
+      midTurnReplyEventIds,
       returnToDefaultTranscript,
       timelineItems,
       timelineRef,

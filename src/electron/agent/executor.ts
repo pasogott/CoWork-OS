@@ -433,10 +433,10 @@ import {
 import { reconcileAnswerCitations, type AnswerCitationSource } from "../../shared/answer-citations";
 import { WorkflowDecomposer } from "./strategy/WorkflowDecomposer";
 import {
-  scorePlanStepIntentAlignment,
-  scoreStepIntentContainment,
-  scoreStepIntentOverlap,
-  STEP_INTENT_MIN_CONTAINMENT,
+  buildStepAlignmentPrompt,
+  type MisalignedStep,
+  parseMisalignedSteps,
+  STEP_ALIGNMENT_SYSTEM_PROMPT,
 } from "./step-intent-alignment";
 import {
   buildProjectGuidanceContext,
@@ -580,6 +580,12 @@ import { ExecutorEventEmitter } from "./executor-event-emitter";
 import { createTimelineEmitter } from "./timeline-emitter";
 import { FinishHookGate } from "./executor-finish-hooks";
 import { LifecycleMutex } from "./executor-lifecycle-mutex";
+import {
+  keepsSubAgentTools,
+  requestsSubAgents,
+  SUB_AGENT_TOOLS,
+  withSubAgentTools,
+} from "./executor-sub-agent-tools";
 import { maybeApplyQualityPasses as maybeApplyQualityPassesUtil } from "./executor-llm-turn-utils";
 import { ProgressScoreEngine } from "./progress-score-engine";
 import { processAssistantResponseText as processAssistantResponseTextUtil } from "./executor-assistant-output-utils";
@@ -745,6 +751,11 @@ import {
   hasUnrecoveredBlockingPlanFailureForAssistantOutput as hasUnrecoveredBlockingPlanFailureForAssistantOutputUtil,
   hasUnrecoveredToolFailureForAssistantOutput as hasUnrecoveredToolFailureForAssistantOutputUtil,
 } from "./executor-completion-utils";
+import {
+  buildFinalAnswerReviewPrompt,
+  FINAL_ANSWER_REVIEW_SYSTEM_PROMPT,
+  parseFinalAnswerReview,
+} from "./final-answer-review";
 import {
   GENERATED_HANDOFF_STEP_DESCRIPTION,
   FINISH_HOOK_STEP_DESCRIPTION,
@@ -1434,6 +1445,11 @@ export class TaskExecutor {
   private readonly finishHookGate = new FinishHookGate();
   /** The step working on what the finish hooks reported, with their report. */
   private finishHookFix?: { stepId: string; feedback: string };
+  /**
+   * What the final review found the delivered answer does not do, once the review has run:
+   * an empty string when it found nothing. Undefined until then.
+   */
+  private deliveredAnswerShortfall?: string;
   private failedFinishHookStepIds: string[] = [];
   private modelId!: string;
   private modelKey!: string;
@@ -7456,6 +7472,7 @@ ${transcript}
 
   // Plan revision tracking to prevent infinite revision loops
   private planRevisionCount: number = 0;
+  private planAlignmentReview?: { plan: Plan; misaligned: MisalignedStep[] };
   private planRevisionLimitLogged = false;
   private readonly maxPlanRevisions: number = 5;
   private planScaffoldRoot: string | null = null;
@@ -8171,7 +8188,7 @@ ${transcript}
       executePlan: () => this.executePlan(),
       verifySuccessCriteria: () => this.verifySuccessCriteria(),
       finalizeTaskWithFallback: async () => {
-        if (!(await this.passFinishHooks())) return;
+        if (!(await this.passCompletionGates())) return;
         // The hooks can have led to a new final answer.
         this.finalizeTaskWithFallback(this.buildResultSummary());
       },
@@ -9570,10 +9587,7 @@ ${transcript}
       lines.push(buildOfficeArtifactVerificationGuidance());
     }
 
-    if (
-      !this.task.parentTaskId &&
-      TaskStrategyService.hasExplicitDelegationRequest(this.currentDelegationRequest())
-    ) {
+    if (requestsSubAgents(this.task, this.currentDelegationRequest())) {
       lines.push(
         "The user explicitly requested delegation. Use actual spawn_agent or orchestrate_agents calls and collect the child results before reconciling them. Serial research passes are not separate agents. Assign public official-source research to web_researcher, local inspection to researcher, and scoped writing to implementer. If delegation is unavailable, report the concrete blocker instead of silently substituting a solo run.",
       );
@@ -13633,6 +13647,74 @@ ${transcript}
     return availableToolNames;
   }
 
+  /**
+   * Required tools of the step that no successful call covered. The plan's tool list is a guess
+   * at how the step will be done, so a look-up beside the real work is waived once the step has
+   * made the change it was for: a finished task must not be reported as failed for taking another
+   * route, such as editing a file where the plan also named a command.
+   */
+  private getMissingRequiredTools(
+    stepContract: StepExecutionContract,
+    requiredToolsSucceeded: Set<string>,
+    satisfiedByPriorMutation: boolean,
+    mutationSatisfiedForFinal: boolean,
+    requiredToolsAttempted: Set<string> = new Set<string>(),
+  ): string[] {
+    return Array.from(stepContract.requiredTools.values()).filter((toolName) => {
+      if (requiredToolsSucceeded.has(toolName)) return false;
+      if (
+        mutationSatisfiedForFinal &&
+        this.isWaivableLookupTool(toolName, requiredToolsAttempted)
+      ) {
+        return false;
+      }
+      if (!satisfiedByPriorMutation) return true;
+      return !(
+        toolName === "write_file" ||
+        toolName === "edit_file" ||
+        toolName === "create_document" ||
+        toolName === "generate_document" ||
+        toolName === "compile_latex" ||
+        toolName === "create_spreadsheet" ||
+        toolName === "generate_spreadsheet" ||
+        toolName === "create_presentation" ||
+        toolName === "generate_presentation" ||
+        toolName === "canvas_create" ||
+        toolName === "canvas_push"
+      );
+    });
+  }
+
+  /**
+   * Workspace look-ups a plan lists beside the real work: they read, they change nothing, and
+   * the step's own change already shows the work was done. Everything else stays required, so a
+   * step that was meant to send mail, drive an app or run the tests still has to do it.
+   * `analyze_image` and `parse_document` stay required too: they bring in the content a step
+   * writes, so a file written without them may hold made-up values.
+   */
+  private static readonly WAIVABLE_LOOKUP_TOOLS: ReadonlySet<string> = new Set([
+    "get_file_info",
+    "glob",
+    "grep",
+    "list_directory",
+    "list_directory_with_sizes",
+    "read_file",
+    "read_files",
+    "search_files",
+  ]);
+
+  /**
+   * Whether a required tool the step never completed can be waived once the step made its
+   * change. Read-only look-ups always can. `run_command` can only when the step actually tried
+   * it: a command that failed or was held is a route the step took and dropped, while a command
+   * it never reached may have been the work itself (running the tests, say).
+   */
+  private isWaivableLookupTool(toolName: string, requiredToolsAttempted: Set<string>): boolean {
+    const canonical = canonicalizeToolNameUtil(toolName);
+    if (TaskExecutor.WAIVABLE_LOOKUP_TOOLS.has(canonical)) return true;
+    return canonical === "run_command" && requiredToolsAttempted.has(canonical);
+  }
+
   private hasRequiredMutationToolContract(stepContract: StepExecutionContract): boolean {
     for (const toolName of stepContract.requiredTools.values()) {
       if (this.isMutationSatisfyingTool(toolName)) return true;
@@ -14817,8 +14899,7 @@ ${transcript}
 
     if (
       this.task &&
-      !this.task.parentTaskId &&
-      TaskStrategyService.hasExplicitDelegationRequest(this.currentDelegationRequest()) &&
+      requestsSubAgents(this.task, this.currentDelegationRequest()) &&
       !nextPlan.steps.some((step) =>
         /\b(spawn_agent|orchestrate_agents)\b/.test(step.description),
       ) &&
@@ -17688,27 +17769,56 @@ ${transcript}
     return [...new Set([...explicit, ...written])];
   }
 
+  /** Paths of files that this run's commands wrote, as `run_command` evidence recorded them. */
+  private getCommandWrittenPaths(): string[] {
+    return Object.values(this.ensureArtifactMutationLedger())
+      .filter(
+        (entry) =>
+          canonicalizeToolNameUtil(entry.evidence.canonical_tool) === "run_command" &&
+          this.mutationEvidenceSatisfiesWriteContract(entry.evidence),
+      )
+      .map((entry) => String(entry.evidence.reported_path || ""))
+      .filter((file) => file.length > 0);
+  }
+
   /**
-   * Requested files of these types that this run wrote and that are on disk now. A command such as
-   * `openssl ... > ssl/verification.txt` leaves no tracked write, so without this the step check
-   * calls a file missing that the run has just made.
+   * Files a step check can inspect besides those the file tools created: requested files on disk
+   * that this run wrote, and files its commands wrote. When the request names its output, another
+   * file of that type (a build log, say) does not stand in for it.
    */
-  private getRequestedArtifactExtensionsOnDisk(
+  private getCommandWrittenArtifacts(
     requiredExtensions: string[],
     trackedWrites: number,
   ): string[] {
-    if (trackedWrites === 0 || requiredExtensions.length === 0) return [];
-    const requestedPaths = this.getRequestedFilePaths();
-    if (requestedPaths.length === 0) return [];
+    if (requiredExtensions.length === 0) return [];
+    const commandWritten = this.getCommandWrittenPaths();
+    if (trackedWrites + commandWritten.length === 0) return [];
 
     const since = this.getRunStartedAtForOutputs();
-    return requiredExtensions.filter((extension) =>
-      requestedPaths.some(
-        (candidate) =>
-          candidate.toLowerCase().endsWith(extension) &&
-          this.isFileWrittenDuringRun(candidate, since),
-      ),
+    const hasRequiredType = (file: string) =>
+      requiredExtensions.includes(path.extname(file).toLowerCase());
+    const requested = this.getRequestedFilePaths().filter(
+      (file) => hasRequiredType(file) && this.isFileWrittenDuringRun(file, since),
     );
+    const namedTypes = new Set(
+      extractExplicitOutputRequirementsUtil(
+        this.task.title || "",
+        this.getContractPrompt(),
+      ).paths.map((file) => path.extname(String(file)).toLowerCase()),
+    );
+    const unnamed = commandWritten.filter(
+      (file) =>
+        hasRequiredType(file) &&
+        !namedTypes.has(path.extname(file).toLowerCase()) &&
+        this.isFileWrittenDuringRun(file, since),
+    );
+    const byPath = new Map(
+      [...requested, ...unnamed].map((file) => [
+        this.normalizeArtifactPathForComparison(file),
+        file,
+      ]),
+    );
+    return [...byPath.values()];
   }
 
   private isFileWrittenDuringRun(candidatePath: string, since: number): boolean {
@@ -18427,6 +18537,11 @@ ${transcript}
       return text.length > maxLength ? `${text.slice(0, maxLength - 1).trimEnd()}…` : text;
     };
     const lines: string[] = [];
+    // What the review of the answer found, in its words: the user is told what the delivered
+    // work does not do, not only that the task finished with warnings.
+    if (this.deliveredAnswerShortfall) {
+      lines.push(`- ${compact(this.deliveredAnswerShortfall, 300)}`);
+    }
     // What the final check found wrong opens the message in the check's own words,
     // so the result does not read as a full success.
     const unmetRequirements = this.getUnmetVerificationRequirements();
@@ -18490,7 +18605,9 @@ ${transcript}
    */
   private appendCompletionFooters(summary: string, completionNotes: string): string {
     const notesFirst =
-      Boolean(completionNotes.trim()) && this.getUnmetVerificationRequirements().length > 0;
+      Boolean(completionNotes.trim()) &&
+      (this.getUnmetVerificationRequirements().length > 0 ||
+        Boolean(this.deliveredAnswerShortfall));
     return [
       notesFirst ? completionNotes : summary,
       notesFirst ? summary : completionNotes,
@@ -18741,6 +18858,11 @@ ${transcript}
     if (this.finishHookGate?.note() && terminalStatus === "ok") {
       terminalStatus = "partial_success";
       failureClass = "required_verification";
+    }
+    // The answer says, or the run's evidence shows, that part of the request is not done.
+    if (this.deliveredAnswerShortfall && terminalStatus === "ok") {
+      terminalStatus = "partial_success";
+      failureClass = "contract_error";
     }
     const answer = this.prepareAnswerCitations(this.selectFinalTaskSummary(resultSummary));
     const checked = this.checkNativeOutput(
@@ -20295,11 +20417,13 @@ ${transcript}
     const requiredTools = stepContract ? Array.from(stepContract.requiredTools.values()) : [];
     const userText = this.getUserAuthoredToolIntentText();
     const policyContext = this.getToolPolicyContext();
+    const keepSubAgentTools = this.keepsSubAgentTools();
     let deferredCount = 0;
     const filtered = tools.filter((tool) => {
       if (tool.name === "send_agent_message" && policyContext.botMessagingAuthorized) {
         return true;
       }
+      if (keepSubAgentTools && SUB_AGENT_TOOLS.has(tool.name)) return true;
       const availability = evaluateToolAvailability(
         tool.name,
         {
@@ -21994,17 +22118,8 @@ ${transcript}
       taskIntent,
       this.getEffectiveTaskDomain(),
     );
-    if (
-      !this.task.parentTaskId &&
-      TaskStrategyService.hasExplicitDelegationRequest(this.currentDelegationRequest())
-    ) {
-      for (const name of [
-        "spawn_agent",
-        "orchestrate_agents",
-        "wait_for_agent",
-        "get_agent_status",
-      ])
-        relevantTools.add(name);
+    if (requestsSubAgents(this.task, this.currentDelegationRequest())) {
+      for (const name of SUB_AGENT_TOOLS) relevantTools.add(name);
     }
     if (relevantTools.has("*")) {
       // Action-heavy intents: keep all built-in tools, cap MCP tools if total is excessive.
@@ -22522,6 +22637,14 @@ ${transcript}
     );
   }
 
+  /** The person asked for sub-agents, so step and wording filters must not hide those tools. */
+  private keepsSubAgentTools(): boolean {
+    const step = this.currentStepId
+      ? this.plan?.steps?.find((candidate) => candidate.id === this.currentStepId)
+      : undefined;
+    return keepsSubAgentTools(this.task, this.currentDelegationRequest(), step?.description);
+  }
+
   private currentDelegationRequest(): string {
     // An empty string is intentional for an automated follow-up. It must not
     // revive a prior request or turn a teammate's report into an instruction.
@@ -22658,9 +22781,14 @@ ${transcript}
       if (!sendTool || alreadyIncluded) return candidateTools;
       return [...candidateTools, sendTool];
     };
+    // Both read from `tools`, so neither can bring back a tool an earlier filter took away.
+    const retainRequestedTools = (candidateTools: Any[]): Any[] => {
+      const retained = retainVerifiedBotMessagingTool(candidateTools);
+      return this.keepsSubAgentTools() ? withSubAgentTools(retained, tools) : retained;
+    };
 
     if (this.isSimpleImageGenerationTask()) {
-      return retainVerifiedBotMessagingTool(
+      return retainRequestedTools(
         tools.filter(
           (tool) =>
             this.isSimpleImageGenerationAllowedTool(String(tool.name || "")) ||
@@ -22677,7 +22805,7 @@ ${transcript}
         currentStep,
         !!currentStep && this.isVerificationStep(currentStep),
       );
-      return retainVerifiedBotMessagingTool(
+      return retainRequestedTools(
         tools.filter((tool) => {
           const name = canonicalizeToolNameUtil(String(tool.name || ""));
           if (excludeDesktopGuiTools && this.isDesktopGuiControlTool(tool)) return false;
@@ -22729,9 +22857,7 @@ ${transcript}
       const scopedDiscoveryTools = tools.filter((tool) =>
         discoveryTools.has(canonicalizeToolNameUtil(String(tool.name || ""))),
       );
-      return retainVerifiedBotMessagingTool(
-        scopedDiscoveryTools.length > 0 ? scopedDiscoveryTools : tools,
-      );
+      return retainRequestedTools(scopedDiscoveryTools.length > 0 ? scopedDiscoveryTools : tools);
     }
 
     if (
@@ -22756,7 +22882,7 @@ ${transcript}
         "revise_plan",
         "request_user_input",
       ]);
-      return retainVerifiedBotMessagingTool(
+      return retainRequestedTools(
         tools.filter((tool) =>
           documentAnalysisTools.has(canonicalizeToolNameUtil(String(tool.name || ""))),
         ),
@@ -22815,7 +22941,7 @@ ${transcript}
         : 0;
     const stepCap = stepKind === "mutation_required" ? 56 : stepKind === "verification" ? 32 : 40;
     return this.capToolCount(
-      retainVerifiedBotMessagingTool(desktopGuiScoped),
+      retainRequestedTools(desktopGuiScoped),
       stepCap + deepWorkBlockedBoost,
       stepCap + deepWorkBlockedBoost,
     );
@@ -29578,6 +29704,32 @@ You are continuing a previous conversation. The context from the previous conver
     return fallbackEvidence || scratchEvidence;
   }
 
+  /** One command can write several files; its evidence names only the first of them. */
+  private recordOtherCommandWrites(opts: {
+    step: PlanStep;
+    toolName: string;
+    input: Any;
+    startedAt: number;
+    stepContract: StepExecutionContract;
+    recordedPath: string | null;
+  }): void {
+    if (canonicalizeToolNameUtil(opts.toolName) !== "run_command") return;
+    for (const reportedPath of this.collectShellMutationTargetPaths(opts.input)) {
+      if (reportedPath === opts.recordedPath) continue;
+      const evidence = this.buildObservedMutationEvidence({
+        canonicalToolName: "run_command",
+        reportedPath,
+        thresholdMs: Math.max(0, opts.startedAt - 1000),
+      });
+      if (!evidence || this.isAnalysisScratchMutation(evidence, opts.stepContract)) continue;
+      this.recordArtifactMutationLedgerEntry(evidence.reported_path, {
+        stepId: opts.step.id,
+        tool: opts.toolName,
+        evidence,
+      });
+    }
+  }
+
   private getEquivalentRequiredMutationToolsFromEvidence(
     stepContract: StepExecutionContract,
     evidence: MutationEvidence,
@@ -30752,6 +30904,114 @@ You are continuing a previous conversation. The context from the previous conver
         return false;
       }
     }
+  }
+
+  /**
+   * The gates a normal completion passes: the workspace's finish hooks, then the review of
+   * the answer about to be delivered. False when the run must not finish now.
+   */
+  private async passCompletionGates(): Promise<boolean> {
+    if (!(await this.passFinishHooks())) return false;
+    await this.reviewDeliveredAnswer();
+    return !this.cancelled;
+  }
+
+  /**
+   * Asks the model once whether the answer about to be delivered does what the user asked.
+   * What it finds is carried into the terminal status at completion, so a made-up value or a
+   * requirement the run could not meet is not reported as a completed task.
+   *
+   * Skipped where it would add nothing: a run that is already finishing early or with failed
+   * steps reports that itself, and a sub-agent's work is reviewed by the parent that uses it.
+   */
+  private async reviewDeliveredAnswer(): Promise<void> {
+    if (this.deliveredAnswerShortfall !== undefined) return;
+    if (this.cancelled || this.softDeadlineTriggered || this.wrapUpRequested) return;
+    if (this.task.agentConfig?.temporary === true || isSubAgentTaskShape(this.task)) return;
+    if (this.getEffectiveExecutionMode() === "chat") return;
+    if (this.getUnmetVerificationRequirements().length > 0) return;
+    if ((this.plan?.steps || []).some((step) => step.status === "failed")) return;
+    const answer = String(this.buildResultSummary() || "").trim();
+    const request = String(this.getContractPrompt() || "").trim();
+    if (!answer || !request) return;
+
+    this.deliveredAnswerShortfall = "";
+    const operation = "Review the delivered answer";
+    try {
+      const response: LLMResponse = await this.callLLMWithRetry(
+        () =>
+          this.createMessageWithTimeout(
+            {
+              model: this.modelId,
+              maxTokens: 512,
+              system: FINAL_ANSWER_REVIEW_SYSTEM_PROMPT,
+              messages: [
+                {
+                  role: "user",
+                  content: buildFinalAnswerReviewPrompt({
+                    request,
+                    answer,
+                    toolFailures: this.collectRunToolFailures(),
+                    files: (() => {
+                      const outputs = this.buildTaskOutputSummary();
+                      return [...(outputs?.created || []), ...(outputs?.modifiedFallback || [])];
+                    })(),
+                  }),
+                },
+              ],
+            },
+            LLM_TIMEOUT_MS,
+            operation,
+          ),
+        operation,
+        0,
+      );
+      if (response.usage) {
+        this.updateTracking(
+          response.usage.inputTokens,
+          response.usage.outputTokens,
+          response.usage.cachedTokens,
+        );
+      }
+      const review = parseFinalAnswerReview(this.extractTextFromLLMContent(response.content));
+      if (!review.met) this.deliveredAnswerShortfall = review.shortfall;
+      this.emitEvent("log", {
+        metric: "final_answer_review",
+        verdict: review.met ? "met" : "not_met",
+        ...(review.met ? {} : { shortfall: review.shortfall }),
+      });
+    } catch (error: unknown) {
+      // A review that could not run says nothing about the work: the run finishes as it would
+      // have without it.
+      logger.warn(`${this.logTag} Final answer review did not run:`, error);
+    }
+  }
+
+  /** Distinct tool failures and refusals recorded in this run, newest last. */
+  private collectRunToolFailures(maxEntries = 6): string[] {
+    const getTaskEvents = (this.daemon as Any)?.getTaskEvents;
+    if (typeof getTaskEvents !== "function") return [];
+    let events: TaskEvent[] = [];
+    try {
+      const result = getTaskEvents.call(this.daemon, this.task.id, {
+        types: ["tool_error", "tool_warning"],
+      });
+      if (Array.isArray(result)) events = result;
+    } catch {
+      return [];
+    }
+    const failures = new Set<string>();
+    for (const event of events) {
+      if (!belongsToTaskRun(this.task, event)) continue;
+      const payload = event?.payload || {};
+      const tool = String(payload.tool || "").trim();
+      const error = String(payload.error || payload.warning || "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!tool || !error) continue;
+      failures.add(`${tool}: ${error}`);
+    }
+    return Array.from(failures).slice(-maxEntries);
   }
 
   private applyGoalTerminalState(
@@ -33986,7 +34246,7 @@ ${this.formatGoalStatusMessage()}`;
           this.pauseForOutstandingRequiredDecision();
           return;
         }
-        if (!(await this.passFinishHooks())) return;
+        if (!(await this.passCompletionGates())) return;
       }
 
       // Phase 3: Completion (single guarded finalizer path)
@@ -34696,8 +34956,6 @@ Return ONLY a JSON object:
       });
       this.emitEvent("plan_created", { plan: this.plan });
     }
-
-    this.emitStepIntentAlignmentIfEnabled();
   }
 
   private getStepIntentAlignmentPolicy(): "off" | "balanced" | "strict" {
@@ -34711,51 +34969,6 @@ Return ONLY a JSON object:
     const c = this.task.agentConfig?.stepDecompositionPolicy;
     if (c === "off" || c === "balanced" || c === "strict") return c;
     return this.task.agentConfig?.deepWorkMode ? "balanced" : "off";
-  }
-
-  private emitStepIntentAlignmentIfEnabled(): void {
-    const policy = this.getStepIntentAlignmentPolicy();
-    if (policy === "off" || !this.plan) return;
-    const taskText = `${this.task.title || ""}\n${this.getContractPrompt()}`;
-    const { rows, lowAlignmentStepIds, minScore } = scorePlanStepIntentAlignment(
-      this.plan,
-      taskText,
-    );
-    this.emitEvent("step_intent_scored", { policy, rows, lowAlignmentStepIds, minScore });
-  }
-
-  private emitStepIntentScore(
-    step: PlanStep,
-    phase: "pre_execution" | "post_execution",
-    observedText?: string,
-  ): { lowAlignment: boolean; taskScore: number; observedScore?: number } {
-    const policy = this.getStepIntentAlignmentPolicy();
-    const taskText = `${this.task.title || ""}\n${this.getContractPrompt()}`;
-    const taskScore = scoreStepIntentOverlap(step.description, taskText);
-    const observedScore =
-      typeof observedText === "string" && observedText.trim().length > 0
-        ? scoreStepIntentOverlap(step.description, observedText)
-        : undefined;
-    const threshold = policy === "strict" ? 0.1 : 0.08;
-    // Jaccard alone flags every step of a long task prompt (an orchestration
-    // node prompt runs to thousands of tokens); require low containment too.
-    const taskContainment = scoreStepIntentContainment(step.description, taskText);
-    const lowAlignment =
-      phase === "pre_execution"
-        ? taskScore < threshold && taskContainment < STEP_INTENT_MIN_CONTAINMENT
-        : typeof observedScore === "number" && observedScore < threshold && taskScore < 0.2;
-    this.emitEvent("step_intent_scored", {
-      policy,
-      phase,
-      stepId: step.id,
-      stepKind: step.kind,
-      taskScore,
-      taskContainment,
-      observedScore,
-      lowAlignment,
-      description: step.description.slice(0, 240),
-    });
-    return { lowAlignment, taskScore, observedScore };
   }
 
   private buildObservedStepAlignmentText(stepId: string): string {
@@ -34830,39 +35043,36 @@ Return ONLY a JSON object:
     };
   }
 
-  private async suggestAlignedReplacementSteps(step: PlanStep): Promise<NewPlanStep[] | null> {
+  /** Steps the model judges to be off task. A failed or unreadable reply flags none. */
+  private async findMisalignedSteps(
+    steps: PlanStep[],
+    phase: "pre_execution" | "post_execution",
+    observedText?: string,
+  ): Promise<MisalignedStep[]> {
     try {
+      const taskText = `${this.task.title || ""}\n${this.getContractPrompt()}`;
       const response: LLMResponse = await this.callLLMWithRetry(
         () =>
           this.createMessageWithTimeout(
             {
               model: this.modelId,
-              maxTokens: 1024,
-              system:
-                "You repair a misaligned execution step for a coding agent. " +
-                'Output ONLY a JSON array of 1-3 objects with key "description" (string). ' +
-                "Each replacement step must be concrete, aligned to the original task, and executable.",
+              maxTokens: 2048,
+              system: STEP_ALIGNMENT_SYSTEM_PROMPT,
               messages: [
                 {
                   role: "user",
                   content: [
-                    {
-                      type: "text",
-                      text:
-                        `Original task:\n${this.task.title || ""}\n${this.getContractPrompt()}\n\n` +
-                        `Misaligned step:\n${step.description}\n\n` +
-                        "Return replacement steps only.",
-                    },
+                    { type: "text", text: buildStepAlignmentPrompt(taskText, steps, observedText) },
                   ],
                 },
               ],
             },
             LLM_TIMEOUT_MS,
-            "repair misaligned step",
+            "check step alignment",
             undefined,
             { suppressStreaming: true },
           ),
-        "repair misaligned step",
+        "check step alignment",
         0,
       );
       if (response.usage) {
@@ -34872,26 +35082,24 @@ Return ONLY a JSON object:
           response.usage.cachedTokens,
         );
       }
-      const text = (response.content || [])
+      const reply = (response.content || [])
         .filter(
           (b): b is { type: "text"; text: string } =>
             b.type === "text" && typeof b.text === "string",
         )
         .map((b) => b.text)
         .join("");
-      const jsonMatch = text.match(/\[[\s\S]*\]/);
-      if (!jsonMatch) return null;
-      const parsed = JSON.parse(jsonMatch[0]) as Array<{ description?: string }>;
-      const out = parsed
-        .slice(0, 3)
-        .map((item) => ({
-          description: String(item.description || "").trim(),
-          kind: "primary" as const,
-        }))
-        .filter((item) => item.description.length > 8);
-      return out.length > 0 ? out : null;
-    } catch {
-      return null;
+      const misaligned = parseMisalignedSteps(reply, steps);
+      this.emitEvent("step_intent_scored", {
+        policy: this.getStepIntentAlignmentPolicy(),
+        phase,
+        stepIds: steps.map((step) => step.id),
+        misaligned,
+      });
+      return misaligned;
+    } catch (error) {
+      logger.warn(`${this.logTag} Step alignment check failed; keeping the plan as is.`, error);
+      return [];
     }
   }
 
@@ -34910,12 +35118,28 @@ Return ONLY a JSON object:
     const policy = this.getStepIntentAlignmentPolicy();
     if (policy === "off" || step.kind === "verification" || step.kind === "recovery") return false;
     if (!this.canRewriteStepViaPlanRevision(step)) return false;
-    const assessment = this.emitStepIntentScore(step, "pre_execution");
-    if (!assessment.lowAlignment) return false;
     if (policy === "balanced" && !this.task.agentConfig?.deepWorkMode) return false;
-    const replacements = await this.suggestAlignedReplacementSteps(step);
-    if (!replacements || replacements.length === 0) return false;
-    return this.replaceCurrentStepWithRevision(step, replacements, "step_intent_realignment");
+    if (!this.plan) return false;
+    // One review covers the whole plan, so later steps cost no further call.
+    if (this.planAlignmentReview?.plan !== this.plan) {
+      const plan = this.plan;
+      const steps = plan.steps.filter(
+        (s) =>
+          s === step ||
+          (s.status === "pending" && s.kind !== "verification" && s.kind !== "recovery"),
+      );
+      this.planAlignmentReview = {
+        plan,
+        misaligned: await this.findMisalignedSteps(steps, "pre_execution"),
+      };
+    }
+    const finding = this.planAlignmentReview.misaligned.find((item) => item.stepId === step.id);
+    if (!finding || finding.replacements.length === 0) return false;
+    return this.replaceCurrentStepWithRevision(
+      step,
+      finding.replacements.map((description) => ({ description, kind: "primary" as const })),
+      "step_intent_realignment",
+    );
   }
 
   /**
@@ -35928,13 +36152,16 @@ Return ONLY a JSON object:
 
       const postVerificationStatus = step.status as PlanStep["status"];
       if (postVerificationStatus === "completed" || postVerificationStatus === "failed") {
-        const observedText = this.buildObservedStepAlignmentText(step.id);
-        const postAssessment = this.emitStepIntentScore(step, "post_execution", observedText);
-        if (
-          postAssessment.lowAlignment &&
+        const observedText =
           this.getStepIntentAlignmentPolicy() === "strict" &&
           step.kind !== "verification" &&
-          step.kind !== "recovery"
+          step.kind !== "recovery" &&
+          this.planRevisionCount < this.maxPlanRevisions
+            ? this.buildObservedStepAlignmentText(step.id)
+            : "";
+        if (
+          observedText &&
+          (await this.findMisalignedSteps([step], "post_execution", observedText)).length > 0
         ) {
           const priorStatus = postVerificationStatus;
           step.status = "in_progress";
@@ -37053,7 +37280,10 @@ Return ONLY a JSON object:
       const createdFilesBeforeStep = createdFilesBeforeStepList.length;
       const artifactVerificationTargets = this.getArtifactVerificationTargets(
         step,
-        createdFilesBeforeStepList,
+        [
+          ...createdFilesBeforeStepList,
+          ...this.getCommandWrittenArtifacts(requiredArtifactExtensions, createdFilesBeforeStep),
+        ],
         requiredArtifactExtensions,
       );
       const artifactVerificationTargetTokens = this.buildArtifactTargetTokenSet(
@@ -39836,6 +40066,14 @@ Return ONLY a JSON object:
                                   tool: content.name,
                                   evidence,
                                 });
+                                this.recordOtherCommandWrites({
+                                  step,
+                                  toolName: content.name,
+                                  input: content.input,
+                                  startedAt: toolStartedAt ?? stepStartedAt,
+                                  stepContract,
+                                  recordedPath: evidence.reported_path,
+                                });
                                 if (evidence.reported_path) {
                                   this.maybePinTaskRootFromMutationPath(evidence.reported_path, {
                                     stepId: step.id,
@@ -41199,11 +41437,11 @@ Return ONLY a JSON object:
       const browserSessionVerificationPassed = browserChecklistResult
         ? browserChecklistResult.passed
         : browserSessionEvidenceSatisfied;
-      for (const extension of this.getRequestedArtifactExtensionsOnDisk(
+      for (const file of this.getCommandWrittenArtifacts(
         requiredArtifactExtensions,
         createdFilesAfterStep + (stepSucceededWithFileMutation ? 1 : 0),
       )) {
-        artifactExtensionsAvailable.add(extension);
+        artifactExtensionsAvailable.add(path.extname(file).toLowerCase());
       }
       const alternativeArtifactExtensionGroups = this.getAlternativeArtifactExtensionGroups();
       const missingRequiredArtifactExtensions = requiredArtifactExtensions.filter(
@@ -41334,24 +41572,12 @@ Return ONLY a JSON object:
         : mutationSatisfied;
       const satisfiedByPriorMutation = !mutationSatisfiedForFinal && priorMutationReuse.satisfied;
 
-      const missingRequiredTools = Array.from(stepContract.requiredTools.values()).filter(
-        (toolName) => {
-          if (requiredToolsSucceeded.has(toolName)) return false;
-          if (!satisfiedByPriorMutation) return true;
-          return !(
-            toolName === "write_file" ||
-            toolName === "edit_file" ||
-            toolName === "create_document" ||
-            toolName === "generate_document" ||
-            toolName === "compile_latex" ||
-            toolName === "create_spreadsheet" ||
-            toolName === "generate_spreadsheet" ||
-            toolName === "create_presentation" ||
-            toolName === "generate_presentation" ||
-            toolName === "canvas_create" ||
-            toolName === "canvas_push"
-          );
-        },
+      const missingRequiredTools = this.getMissingRequiredTools(
+        stepContract,
+        requiredToolsSucceeded,
+        satisfiedByPriorMutation,
+        mutationSatisfiedForFinal,
+        requiredToolsAttempted,
       );
       // A text-only mutation turn can keep the kernel alive until its loop
       // budget is exhausted (there are no tool results on which to run the
@@ -42228,7 +42454,7 @@ Return ONLY a JSON object:
         this.pauseForOutstandingRequiredDecision();
         return;
       }
-      if (!(await this.passFinishHooks())) return;
+      if (!(await this.passCompletionGates())) return;
       this.finalizeTaskWithFallback(this.buildResultSummary());
     } catch (error: Any) {
       // A resumed run ends like a first run: failed steps finalize the task (often as a
@@ -42366,7 +42592,7 @@ Return ONLY a JSON object:
         }
         // All steps were already completed before interruption — just finalize
         logger.info(`${this.logTag} All plan steps already completed, finalizing`);
-        if (!(await this.passFinishHooks())) return;
+        if (!(await this.passCompletionGates())) return;
         this.finalizeTaskWithFallback(this.buildResultSummary());
         return;
       }
@@ -42445,7 +42671,7 @@ Return ONLY a JSON object:
         return;
       }
 
-      if (!(await this.passFinishHooks())) return;
+      if (!(await this.passCompletionGates())) return;
       this.finalizeTaskWithFallback(this.buildResultSummary());
     } catch (error: Any) {
       if (this.cancelled) {

@@ -186,6 +186,12 @@ function friendlyBrowserCompletedLabel(toolName: string): string {
   return browserToolDisplayName(toolName);
 }
 
+/** A tool's name in plain words, for a list of tools: `run_command` is "Run command". */
+export function toolDisplayName(toolName: string): string {
+  const words = toolName.replace(/[-_]+/g, " ").trim();
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : toolName;
+}
+
 /** Short label for parallel lane "running" state */
 export function friendlyToolRunningLabel(toolName: string | undefined): string {
   const t = (toolName || "").trim();
@@ -519,7 +525,7 @@ function detailSuffix(res: Record<string, unknown>, tool: string): string {
   }
   if (res.content && typeof res.content === "string") {
     const lines = res.content.split("\n").length;
-    return ` — ${lines} lines`;
+    return ` — ${lines} line${lines === 1 ? "" : "s"}`;
   }
   if (tool === "run_command" && typeof res.exitCode === "number") {
     return res.exitCode === 0 ? "" : ` (exit ${res.exitCode})`;

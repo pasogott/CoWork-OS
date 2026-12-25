@@ -81,6 +81,7 @@ import {
   type HomeSessions,
 } from "./utils/home-sessions";
 import { SidebarRail } from "./components/sidebar/SidebarRail";
+import { SidebarResizeHandle } from "./components/sidebar/SidebarResizeHandle";
 import { TITLE_BAR_CONTEXT_SLOT_ID } from "./utils/title-bar-slot";
 import { useMainColumnRightEdge } from "./hooks/useMainColumnRightEdge";
 import {
@@ -5444,12 +5445,18 @@ export function App() {
         })();
       }
 
+      // Parallel tool calls can each ask for something: one answer must not hide the others.
+      const hasOpenRequest = [
+        ...pendingApprovalsRef.current.values(),
+        ...pendingInputRequestsRef.current.values(),
+      ].some((request) => request.taskId === event.taskId);
       if (
-        event.type === "task_resumed" ||
-        event.type === "approval_granted" ||
-        event.type === "approval_denied" ||
-        event.type === "input_request_resolved" ||
-        event.type === "input_request_dismissed"
+        !hasOpenRequest &&
+        (event.type === "task_resumed" ||
+          event.type === "approval_granted" ||
+          event.type === "approval_denied" ||
+          event.type === "input_request_resolved" ||
+          event.type === "input_request_dismissed")
       ) {
         void (async () => {
           try {
@@ -9888,6 +9895,7 @@ export function App() {
                 uiDensity={uiDensity}
               />
             )}
+            {!leftSidebarCollapsed && <SidebarResizeHandle />}
             <Suspense
               fallback={currentView === "main" ? <TaskViewSkeleton /> : <LazyViewFallback />}
             >
