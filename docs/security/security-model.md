@@ -129,7 +129,7 @@ CoWork now models outbound transfer separately from generic network reads.
 - `web_fetch` is a network read and stays in the `network_access` lane
 - `http_request` stays in `network_access` only for plain `GET` or `HEAD` requests with no body and no custom headers
 - mutating or payload-carrying `http_request` calls are classified as `data_export`
-- `analyze_image` and `read_pdf_visual` are also classified as `data_export` because file bytes are sent to external model providers
+- `analyze_image` and `read_pdf_visual` are also classified as `data_export` because file bytes are sent to external model providers. [Standing consent](../permission-system.md#looking-at-pictures-and-pdf-pages) can answer that question for a workspace or for all of them; it never answers whether a file outside the workspace may be read
 - `parse_document` is the local document/PDF text extraction path. Uploaded PDF excerpts and parser results remain untrusted document data, but ordinary PDF text reading does not become `data_export` unless the task uses an outbound tool such as `read_pdf_visual`.
 
 ### Destination Controls
@@ -139,6 +139,19 @@ CoWork now models outbound transfer separately from generic network reads.
 - permission rules can now target a specific domain, optionally scoped to one tool
 - a profile `domainRules` allowlist/deny list is evaluated deny-first and cannot be widened by a
   later permission rule or approval
+
+### GPU Machines
+
+The `gpu_*` tools run commands on, and copy files to and from, a machine outside this computer:
+
+- only machines the person added in Settings can be reached, and the agent sees their names, not their addresses, users or key paths;
+- the first use in a task asks the person, whatever the permission mode or access profile, Full access included; the answer covers that task, its sub-agents and that machine. A task that cannot ask is refused, unless a saved allow rule names the tool;
+- the connection accepts only a host key the person trusted, in Settings or in their own `known_hosts`. A changed key stops it until they trust the new one;
+- CoWork stores the path of the private key, never the key, and never asks for a password;
+- uploads pass the workspace read rules and downloads its write rules, so protected files stay out of reach;
+- commands there are not sandboxed: they run with the rights of the machine's user. Do not add a machine that holds data the agent must not see.
+
+See [Cloud GPU machines](../cloud-gpu.md).
 
 ### Approval Context
 

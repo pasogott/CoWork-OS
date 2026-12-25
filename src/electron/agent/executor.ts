@@ -612,6 +612,15 @@ import {
 } from "./tool-policy-engine";
 import { MEETING_ARTIFACT_TOOLS, hasMeetingArtifactIntent } from "./meeting-tool-intent";
 import { CREDENTIAL_REQUEST_TOOL, hasCredentialIntent } from "./credential-tool-intent";
+import { gpuToolTimeoutMs } from "./gpu-tool-intent";
+import {
+  describeStepWorkBeforeWait,
+  findStepWorkBeforeWait,
+  STEP_WAIT_EVENT_TYPES,
+  type StepWorkBeforeWait,
+} from "./step-event-wait";
+import { GPU_CHANGE_TOOLS, isGpuToolName } from "../../shared/gpu-machines";
+import { requestsGpuMachine } from "../gpu-machines/request";
 import { mentionsSession, sessionIdsInText } from "./tools/session-read";
 import { userTypedFollowUpText } from "./follow-up-provenance";
 import { userTypedWords } from "./user-typed-words";
@@ -760,7 +769,6 @@ import {
   GENERATED_HANDOFF_STEP_DESCRIPTION,
   FINISH_HOOK_STEP_DESCRIPTION,
   isGeneratedHandoffStep,
-  MAX_VERIFICATION_REPAIR_PASSES,
   MIN_TURNS_FOR_VERIFICATION_REPAIR,
   SOURCED_ANSWER_VERIFICATION_STEP_DESCRIPTION,
   MATCHING_OUTPUTS_VERIFICATION_STEP_DESCRIPTION,
@@ -771,6 +779,8 @@ import {
   answerLinksOutput,
   buildOfficeArtifactVerificationGuidance,
   buildUnlinkedSourceCellsFinding,
+  REPAIR_PROGRESS_SYSTEM_PROMPT,
+  buildRepairProgressPrompt,
   buildVerificationRecheckStepContext,
   buildVerificationRepairStepContext,
   buildVerificationSeverityGuidance,
@@ -780,6 +790,8 @@ import {
   isBlockingVerificationVerdict,
   isVerificationRecheckStepDescription,
   isVerificationRepairStepDescription,
+  parseRepairProgressReply,
+  type VerificationRepairAttempt,
   mentionsOfficeArtifact,
   requestsFileLinks,
   requestsSourceLinks,
@@ -1266,6 +1278,8 @@ const PARALLEL_TOOL_CALL_EXPLICIT_DENYLIST = new Set<string>([
   "run_applescript",
   "schedule_task",
   "wait_for_event",
+  // Each builds on what the one before it did on the machine.
+  ...GPU_CHANGE_TOOLS,
   "spawn_agent",
   "orchestrate_agents",
   "send_agent_message",
@@ -1831,16 +1845,24 @@ export class TaskExecutor {
       if (reconciledPosthoc) return true;
 
       return (
-        this.hasCompletedRecoveryStepAfter(failedStepIndex) ||
+        this.isRecoverySettledAfter(failedStepIndex) ||
         this.isFailedLookupStepSupersededByVerification(steps[failedStepIndex])
       );
     });
   }
 
-  private hasCompletedRecoveryStepAfter(failedStepIndex: number): boolean {
+  /**
+   * A completed recovery step makes up for the failure before it. So does a finished re-check,
+   * whatever it found: it looked at the work as it is now, so its own result decides.
+   */
+  private isRecoverySettledAfter(failedStepIndex: number): boolean {
     return (this.plan?.steps || [])
       .slice(failedStepIndex + 1)
-      .some((candidate) => candidate.status === "completed" && this.isRecoveryPlanStep(candidate));
+      .some((candidate) =>
+        isVerificationRecheckStepDescription(candidate.description)
+          ? candidate.status === "completed" || candidate.status === "failed"
+          : candidate.status === "completed" && this.isRecoveryPlanStep(candidate),
+      );
   }
 
   /**
@@ -7476,9 +7498,11 @@ ${transcript}
   private planRevisionLimitLogged = false;
   private readonly maxPlanRevisions: number = 5;
   private planScaffoldRoot: string | null = null;
-  // Verification repair pass (one per task): findings by repair/re-check step id.
+  // Verification repair passes: findings by repair/re-check step id.
   private verificationRepairPassesUsed = 0;
   private verificationRepairFindingsByStepId: Map<string, string> = new Map();
+  /** The closing message of each finished repair step, for the pass after it. */
+  private verificationRepairReportsByStepId: Map<string, string> = new Map();
 
   // Failed approach tracking to prevent retrying the same failed strategies
   private failedApproaches: Set<string> = new Set();
@@ -12554,6 +12578,13 @@ ${transcript}
       return normalizedSettingsTimeout ?? 45 * 60 * 1000;
     }
 
+    if (isGpuToolName(toolName)) {
+      return (
+        normalizedSettingsTimeout ??
+        gpuToolTimeoutMs(toolName, toolInput, TaskExecutor.APPROVAL_GATED_TOOL_TIMEOUT_MS)
+      );
+    }
+
     // Private input and approvals wait for a human; cancellation is forwarded to the credential service.
     if (toolName === "browser_vault") return normalizedSettingsTimeout ?? 20 * 60 * 1000;
 
@@ -13448,6 +13479,12 @@ ${transcript}
       // A call that writes several files (create_document with formats) lists them all.
       for (const outputPath of collectReportedOutputPathsUtil(result)) {
         if (outputPath !== filename) this.fileOperationTracker.recordFileCreation(outputPath);
+      }
+    }
+    // Files brought back from a GPU machine; the input path is the one on the machine.
+    if (toolSucceeded && toolName === "gpu_download" && Array.isArray(result?.files)) {
+      for (const file of result.files) {
+        if (typeof file === "string") this.fileOperationTracker.recordFileCreation(file);
       }
     }
     // canvas_export writes a page folder (index.html + assets/); each file is task output.
@@ -15663,8 +15700,11 @@ ${transcript}
       const hasFileMutationTool = requiredTools.has("write_file") || requiredTools.has("edit_file");
       const hasSpecializedArtifactTool =
         requiredTools.has("application_operation") ||
-        // The plan says a command writes the file ("run the export script").
-        (declaresOutputs && requiredTools.has("run_command")) ||
+        // The plan says a command writes the file ("run the export script"), or a GPU machine.
+        (declaresOutputs &&
+          Array.from(requiredTools).some(
+            (name) => name === "run_command" || isGpuToolName(name),
+          )) ||
         requiredTools.has("create_document") ||
         requiredTools.has("generate_document") ||
         requiredTools.has("compile_latex") ||
@@ -16418,6 +16458,7 @@ ${transcript}
     return (
       hasNativeApplicationOutputIntent(taskText) ||
       requestsCliAnythingApp(taskText) ||
+      requestsGpuMachine(taskText) ||
       /\b(edit|modify|change|update|retouch|inpaint|remove|replace|analy[sz]e|describe|review|compare|inspect|website|webapp|code|component|page|ui|screenshot)\b/.test(
         taskText,
       ) ||
@@ -17990,6 +18031,91 @@ ${transcript}
     return undefined;
   }
 
+  /** The repair passes of this task that have finished, oldest first. */
+  private getFinishedVerificationRepairs(): VerificationRepairAttempt[] {
+    return (this.plan?.steps || [])
+      .filter(
+        (step) =>
+          isVerificationRepairStepDescription(step.description) &&
+          (step.status === "completed" || step.status === "failed"),
+      )
+      .map((step) => ({
+        findings: this.getVerificationRepairFindingsForStep(step) || "(not recorded)",
+        report: this.verificationRepairReportsByStepId?.get(step.id),
+      }));
+  }
+
+  /**
+   * The re-check still found blocking issues, so the repair before it did not do its job:
+   * show it as failed. The re-check carries the open issues, so the repair itself no longer
+   * decides the outcome.
+   */
+  private markRepairRefutedByRecheck(recheckStep: PlanStep, findings: string): void {
+    const steps = this.plan?.steps || [];
+    const repair = steps
+      .slice(
+        0,
+        steps.findIndex((candidate) => candidate.id === recheckStep.id),
+      )
+      .findLast((candidate) => isVerificationRepairStepDescription(candidate.description));
+    if (!repair) return;
+    this.getSessionRuntime().markRecoveredFailureStep(repair.id);
+    if (repair.status !== "completed") return;
+    repair.status = "failed";
+    repair.error = `The re-check still found: ${findings || "blocking issues"}`;
+    this.emitEvent("step_failed", { step: repair, reason: repair.error });
+  }
+
+  /**
+   * After a failed re-check, asks the model whether one more repair is worth it. A judgement
+   * that could not run ends the repairs: the next repair would need the same model.
+   */
+  private async isAnotherVerificationRepairWorthIt(
+    attempts: VerificationRepairAttempt[],
+    findings: string,
+  ): Promise<boolean> {
+    const operation = "Review the repair progress";
+    try {
+      const response: LLMResponse = await this.callLLMWithRetry(
+        () =>
+          this.createMessageWithTimeout(
+            {
+              model: this.modelId,
+              maxTokens: 512,
+              system: REPAIR_PROGRESS_SYSTEM_PROMPT,
+              messages: [
+                {
+                  role: "user",
+                  content: buildRepairProgressPrompt({
+                    request: String(this.getContractPrompt() || ""),
+                    attempts,
+                    findings,
+                  }),
+                },
+              ],
+            },
+            LLM_TIMEOUT_MS,
+            operation,
+          ),
+        operation,
+        0,
+      );
+      if (response.usage) {
+        this.updateTracking(
+          response.usage.inputTokens,
+          response.usage.outputTokens,
+          response.usage.cachedTokens,
+        );
+      }
+      return parseRepairProgressReply(
+        String(this.extractTextFromLLMContent(response.content) || ""),
+      );
+    } catch (error: unknown) {
+      logger.warn(`${this.logTag} Repair progress review did not run:`, error);
+      return false;
+    }
+  }
+
   /** Whether the task can still afford a repair step plus a re-check. */
   private hasBudgetForVerificationRepair(stepLoopBudgetStopped: boolean): boolean {
     if (stepLoopBudgetStopped) return false;
@@ -18015,9 +18141,7 @@ ${transcript}
   private findDeterministicVerificationGap(step: PlanStep, stepLoopBudgetStopped: boolean): string {
     if (!this.isVerificationStep(step)) return "";
     if (isVerificationRecheckStepDescription(step.description)) return "";
-    if ((Number(this.verificationRepairPassesUsed) || 0) >= MAX_VERIFICATION_REPAIR_PASSES) {
-      return "";
-    }
+    if ((Number(this.verificationRepairPassesUsed) || 0) > 0) return "";
     if (!requestsSourceLinks(`${this.task?.title || ""}\n${this.getContractPrompt() || ""}`)) {
       return "";
     }
@@ -18032,30 +18156,44 @@ ${transcript}
    * When the final verification step answers FAIL_BLOCKING with fixable
    * findings, append one repair step and one re-check step through the plan
    * revision path. The failed verification counts as recovered only once the
-   * repair step completes; the re-check then decides the outcome. At most one
-   * repair pass runs per task, and none runs for failures that need the user
-   * or outside access, or when the task is out of budget.
+   * repair step completes; the re-check then decides the outcome. A failed
+   * re-check gets another pass while the model judges that worthwhile. None runs
+   * for failures that need the user or outside access, or when the task is out
+   * of budget.
    */
-  private maybeScheduleVerificationRepair(opts: {
+  private async maybeScheduleVerificationRepair(opts: {
     step: PlanStep;
     verdictText: string;
     failureReason: string;
     isFinalVerification: boolean;
     stepLoopBudgetStopped: boolean;
     inPlaceRetryCouldEdit: boolean;
-  }): boolean {
+  }): Promise<boolean> {
     if (!this.plan) return false;
     const { step } = opts;
     const isFinalVerification = opts.isFinalVerification && this.isVerificationStep(step);
-    const decision = decideVerificationRepair({
+    let decision = decideVerificationRepair({
       verdictText: opts.verdictText,
       failureReason: opts.failureReason,
       isFinalVerification,
-      isRecheckStep: isVerificationRecheckStepDescription(step.description),
-      repairPassesUsed: Number(this.verificationRepairPassesUsed) || 0,
       priorRepairAttemptInStep: opts.inPlaceRetryCouldEdit,
-      budgetAvailable: this.hasBudgetForVerificationRepair(opts.stepLoopBudgetStopped),
+      // A repair without room in the plan for its re-check would go unchecked.
+      budgetAvailable:
+        this.hasBudgetForVerificationRepair(opts.stepLoopBudgetStopped) &&
+        this.plan.steps.length + 2 <= MAX_TOTAL_STEPS,
     });
+    if (decision.repair) {
+      const attempts = this.getFinishedVerificationRepairs();
+      if (
+        attempts.length > 0 &&
+        !(await this.isAnotherVerificationRepairWorthIt(attempts, decision.findings))
+      ) {
+        decision = { repair: false, reason: "no_progress" };
+      } else if (this.cancelled || this.wrapUpRequested) {
+        // Asked to stop while the model was judging.
+        decision = { repair: false, reason: "budget_exhausted" };
+      }
+    }
     if (!decision.repair) {
       if (
         decision.reason !== "not_final_verification" &&
@@ -18237,8 +18375,7 @@ ${transcript}
       if (candidate.status !== "failed") return false;
       return (
         Boolean(this.stepContractReconciliationLedger?.[candidate.id]) ||
-        (recovered.has(candidate.id) &&
-          this.hasCompletedRecoveryStepAfter(failedStepIndex + 1 + index)) ||
+        (recovered.has(candidate.id) && this.isRecoverySettledAfter(failedStepIndex + 1 + index)) ||
         this.isFailedLookupStepSupersededByVerification(candidate)
       );
     });
@@ -18273,7 +18410,19 @@ ${transcript}
     const recoverySteps = steps
       .slice(failedStepIndex + 1)
       .filter((candidate) => this.isRecoveryPlanStep(candidate));
-    if (recoverySteps.some((candidate) => candidate.status !== "completed")) return false;
+    // A verification repair is judged by its re-check, not by its own status.
+    if (
+      recoverySteps.some(
+        (candidate) =>
+          candidate.status !== "completed" &&
+          !(
+            isVerificationRepairStepDescription(candidate.description) &&
+            this.getResolvedRecoveredFailureStepIds().includes(candidate.id)
+          ),
+      )
+    ) {
+      return false;
+    }
 
     const stepContract = this.resolveStepExecutionContract(step);
     if (stepContract.targetPaths.length > 0) {
@@ -22920,6 +23069,9 @@ ${transcript}
       // admitted them; the PACT runtime admits and approves every call itself. Step prose
       // rarely names a file write, so step scoping would otherwise hide them from every step.
       if (tool.runtime?.capabilityTags?.[0] === "business") return true;
+      // GPU machine tools likewise: the task's own words admitted them, and a plan step such as
+      // "Compile the renderer" does not say where it runs.
+      if (isGpuToolName(name)) return true;
       return allowlist.has(name);
     });
 
@@ -24392,7 +24544,13 @@ You are continuing a previous conversation. The context from the previous conver
   }
 
   private isExecutionTool(toolName: string): boolean {
-    return toolName === "run_command" || toolName === "run_applescript";
+    return (
+      toolName === "run_command" ||
+      toolName === "run_applescript" ||
+      // Commands on the person's GPU machine.
+      toolName === "gpu_run_command" ||
+      toolName === "gpu_job_start"
+    );
   }
 
   private isCrossStepFailureBlockExemptTool(toolName: string): boolean {
@@ -25265,7 +25423,7 @@ You are continuing a previous conversation. The context from the previous conver
 
     // Create new PlanStep objects for each new step
     const newPlanSteps: PlanStep[] = newSteps.map((step, index) => ({
-      id: `revised-${Date.now()}-${index}`,
+      id: `revised-${Date.now()}-${this.planRevisionCount}-${index}`,
       ...step,
       status: "pending" as const,
     }));
@@ -26124,7 +26282,8 @@ You are continuing a previous conversation. The context from the previous conver
    * signature is the file — different patterns on the same file IS a loop.
    * For read-like tools (sed/cat/head/tail), the signature includes the
    * line-range arguments so that reading *different* sections of the same
-   * file is NOT treated as a loop.
+   * file is NOT treated as a loop.  For shell commands it includes the whole
+   * command.
    */
   private extractToolSignature(toolName: string, input: Any): string {
     const file = this.extractToolTarget(toolName, input);
@@ -26140,17 +26299,14 @@ You are continuing a previous conversation. The context from the previous conver
       return `${file}#${payloadHash}`;
     }
 
-    const category = this.normalizeToolCategory(toolName, input);
+    // A shell command can do anything with the file it names: write a test program to it, run
+    // it, read another part of it. Only the same command again is a repeat.
+    if (toolName === "run_command" || toolName === "execute_command") {
+      return `${file}#${createHash("sha1").update(String(input.command)).digest("hex").slice(0, 12)}`;
+    }
 
     // For read-like ops, include the line-range so different sections don't match
-    if (category === "read") {
-      if ((toolName === "run_command" || toolName === "execute_command") && input?.command) {
-        // Extract sed line range like "360,580" or head/tail -n count
-        const rangeMatch = input.command.match(/-n\s+'?(\d+[,p]\d*p?)'?/);
-        const headTailMatch = input.command.match(/(?:head|tail)\s+-(?:n\s*)?(\d+)/);
-        const qualifier = rangeMatch?.[1] || headTailMatch?.[1] || "";
-        return qualifier ? `${file}:${qualifier}` : file;
-      }
+    if (this.normalizeToolCategory(toolName, input) === "read") {
       // Built-in read_file with offset/limit
       const offset = input?.offset ?? input?.start_line ?? "";
       const limit = input?.limit ?? input?.end_line ?? "";
@@ -26164,12 +26320,17 @@ You are continuing a previous conversation. The context from the previous conver
 
   /**
    * Extract a coarse-grained target key for progress checks.
-   * Unlike `extractToolSignature`, this intentionally drops read-range qualifiers
-   * so repeated probing of different ranges on the same file can still be detected.
+   * Unlike `extractToolSignature`, this intentionally drops read-range and command
+   * qualifiers so repeated probing of different ranges on the same file can still be detected.
    */
   private extractToolBaseTarget(toolName: string, input: Any): string {
     const category = this.normalizeToolCategory(toolName, input);
-    if (category === "read" || isFileMutationToolNameUtil(canonicalizeToolNameUtil(toolName))) {
+    if (
+      category === "read" ||
+      toolName === "run_command" ||
+      toolName === "execute_command" ||
+      isFileMutationToolNameUtil(canonicalizeToolNameUtil(toolName))
+    ) {
       const file = this.extractToolTarget(toolName, input);
       if (file) return file;
     }
@@ -26182,9 +26343,11 @@ You are continuing a previous conversation. The context from the previous conver
    * same target repeatedly without making meaningful progress.
    * Returns true if a loop is detected and a break message should be injected.
    *
-   * - search/grep: 3+ calls on the same file (regardless of pattern) = loop
-   * - read/sed/cat: 3+ calls on the same file AND same line range = loop
+   * `threshold` calls in a row count as a loop when they are:
+   * - search tools on the same file (regardless of pattern)
+   * - read tools on the same file AND same line range
    *   (different line ranges = progressive exploration, not a loop)
+   * - the same shell command, or the same edit, again
    */
   private detectToolLoop(
     recentCalls: ToolLoopCall[],
@@ -29384,6 +29547,7 @@ You are continuing a previous conversation. The context from the previous conver
     return (
       this.isFileMutationTool(canonicalToolName) ||
       canonicalToolName === "run_command" ||
+      canonicalToolName === "gpu_download" ||
       canonicalToolName === "application_operation"
     );
   }
@@ -29734,9 +29898,7 @@ You are continuing a previous conversation. The context from the previous conver
     stepContract: StepExecutionContract,
     evidence: MutationEvidence,
   ): string[] {
-    if (canonicalizeToolNameUtil(evidence.canonical_tool) !== "run_command") {
-      return [];
-    }
+    if (!["run_command", "gpu_download"].includes(evidence.canonical_tool)) return [];
     if (!evidence.mtime_after_step_start) {
       return [];
     }
@@ -29976,6 +30138,16 @@ You are continuing a previous conversation. The context from the previous conver
     }
     if (canonicalToolName === "run_command") {
       return this.collectRunCommandMutationEvidence(opts);
+    }
+    if (canonicalToolName === "gpu_download") {
+      // Its result lists the workspace files; its input path is on the machine.
+      const file = Array.isArray(opts.result?.files) ? opts.result.files[0] : undefined;
+      if (opts.result?.success !== true || typeof file !== "string" || !file) return null;
+      return this.buildObservedMutationEvidence({
+        canonicalToolName,
+        reportedPath: file,
+        thresholdMs: Math.max(0, (opts.toolStartedAt ?? opts.stepStartedAt) - 1000),
+      });
     }
     if (!this.isFileMutationTool(canonicalToolName)) {
       return null;
@@ -33337,6 +33509,9 @@ ${this.formatGoalStatusMessage()}`;
   }
 
   private shouldEmitAnswerFirst(): boolean {
+    // This reply has no tools and may be delivered as the result. A sub-agent is started to look
+    // something up or check it, and its parent takes what it reports as found.
+    if (isSubAgentTaskShape(this.task)) return false;
     const directResponseMode = this.getTaskStrategySnapshot()?.directResponseMode;
     if (directResponseMode === "brief_status_then_execute" || directResponseMode === "companion") {
       return false;
@@ -35915,6 +36090,7 @@ Return ONLY a JSON object:
       while (this.paused && !this.cancelled) {
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
+      if (this.pausePlanForEventWait(step)) return;
 
       const completedSteps = this.plan.steps.filter(
         (s) => s.status === "completed" || s.status === "skipped",
@@ -35990,6 +36166,7 @@ Return ONLY a JSON object:
         if (this.cancelled && this.cancelReason !== "timeout") {
           return;
         }
+        if (this.pausePlanForEventWait(step)) return;
         const unfinishedLaterSteps = this.plan.steps
           .slice(index + 1)
           .some((later) => later.status === "pending" || later.status === "in_progress");
@@ -36060,6 +36237,8 @@ Return ONLY a JSON object:
           });
           return;
         }
+
+        if (this.pausePlanForEventWait(step)) return;
 
         // If step was aborted due to timeout or cancellation
         if (this.isAbortLikeError(error)) {
@@ -36368,10 +36547,7 @@ Return ONLY a JSON object:
       if (failedStepIndex < 0) {
         return true;
       }
-      const hasCompletedRecoveryStep = this.plan!.steps.slice(failedStepIndex + 1).some(
-        (candidate) => candidate.status === "completed" && this.isRecoveryPlanStep(candidate),
-      );
-      return !hasCompletedRecoveryStep;
+      return !this.isRecoverySettledAfter(failedStepIndex);
     });
     const successfulSteps = this.plan.steps.filter((s) => s.status === "completed");
     if (this.reliabilityContractReconciliationV3Enabled && unrecoveredFailedSteps.length > 0) {
@@ -36645,6 +36821,7 @@ Return ONLY a JSON object:
     this.ensureVerificationOutcomeSets();
     const isPlanVerifyStep = this.isVerificationStep(step);
     const stepContract = this.resolveStepExecutionContract(step);
+    const workBeforeWait = this.getStepWorkBeforeWait(step);
     this.emitEvent("step_started", {
       step,
       contract_mode: stepContract.mode,
@@ -37182,6 +37359,8 @@ Return ONLY a JSON object:
             : "");
       }
 
+      if (workBeforeWait) stepContext += describeStepWorkBeforeWait(workBeforeWait);
+
       const workspaceAliasHints = this.getStepAliasPathHints(step.id);
       if (workspaceAliasHints.length > 0) {
         stepContext +=
@@ -37225,7 +37404,10 @@ Return ONLY a JSON object:
       const verificationRepairFindings = this.getVerificationRepairFindingsForStep(step);
       if (verificationRepairFindings) {
         stepContext += isVerificationRepairStepDescription(step.description)
-          ? buildVerificationRepairStepContext(verificationRepairFindings)
+          ? buildVerificationRepairStepContext(
+              verificationRepairFindings,
+              this.getFinishedVerificationRepairs(),
+            )
           : buildVerificationRecheckStepContext(verificationRepairFindings);
       }
       if (this.finishHookFix?.stepId === step.id) {
@@ -37318,7 +37500,11 @@ Return ONLY a JSON object:
           }
         }
       }
-      let stepSucceededWithFileMutation = false;
+      const fileBeforeWait =
+        workBeforeWait &&
+        stepContract.requiresMutation &&
+        this.findFileWrittenSince(workBeforeWait.startedAt);
+      let stepSucceededWithFileMutation = Boolean(fileBeforeWait);
       let stepSucceededWithCanvasMutation = false;
       const mutationEvidence: MutationEvidence[] = [];
       const successfulMutationGuardKeys = new Set<string>();
@@ -37331,8 +37517,18 @@ Return ONLY a JSON object:
       let mutationAttempted = false;
       let stepAttemptedToolUse = false;
       let stepAttemptedExecutionTool = false;
-      const requiredToolsAttempted = new Set<string>();
-      const requiredToolsSucceeded = new Set<string>();
+      // A step that goes on after a wait is not asked to do its work a second time.
+      const toolsBeforeWait = (workBeforeWait?.tools ?? []).map(canonicalizeToolNameUtil);
+      const requiredToolsAttempted = new Set<string>(toolsBeforeWait);
+      const requiredToolsSucceeded = new Set<string>(toolsBeforeWait);
+      if (fileBeforeWait) {
+        for (const toolName of this.getEquivalentRequiredMutationToolsFromEvidence(
+          stepContract,
+          fileBeforeWait,
+        )) {
+          requiredToolsSucceeded.add(toolName);
+        }
+      }
       let pendingVideoJob: { provider: string; jobId: string } | undefined;
       let videoProgressIteration = -1;
       let hadToolError = false;
@@ -38278,10 +38474,17 @@ Return ONLY a JSON object:
                 foundBrowserNavigationEvidence &&
                 foundBrowserInspectionEvidence,
             });
+          // The turn ends because the task waits for an event (a GPU job, say): what the step still
+          // owes comes after that, so it is not pushed to do it now.
+          const endsTurnToWait =
+            response.stopReason === "end_turn" &&
+            !responseHasToolUse &&
+            this.daemon.isWaitingForEvent?.(this.task.id) === true;
           if (
             response.stopReason === "end_turn" &&
             stepContract.requiresMutation &&
             !responseHasToolUse &&
+            !endsTurnToWait &&
             !mutationSatisfiedForAssistantText &&
             !priorMutationReuseAfterAssistantText.satisfied &&
             !assistantAskedQuestion &&
@@ -38324,6 +38527,7 @@ Return ONLY a JSON object:
             response.stopReason === "end_turn" &&
             stepContract.requiresMutation &&
             !responseHasToolUse &&
+            !endsTurnToWait &&
             !assistantAskedQuestion &&
             !verificationRerunNudgeInjected &&
             unresolvedVerificationCommandFailures.size > 0
@@ -38359,6 +38563,7 @@ Return ONLY a JSON object:
           if (
             response.stopReason === "end_turn" &&
             !responseHasToolUse &&
+            !endsTurnToWait &&
             !assistantAskedQuestion &&
             !localModelStepFinalizationForced &&
             stepSoftDeadlineWrapUpIteration === 0 &&
@@ -40977,10 +41182,13 @@ Return ONLY a JSON object:
           if (toolLoopProgress.turnInvestigated && !mutationSatisfiedForCheckpoint) {
             firstWriteInvestigationTurns += 1;
           } else if (
-            toolUseNamesThisIteration.includes("run_command") &&
+            toolUseNamesThisIteration.some(
+              (toolName) => toolName === "run_command" || isGpuToolName(toolName),
+            ) &&
             !mutationSatisfiedForCheckpoint
           ) {
-            // Installing, building or configuring is work toward the file, not a read loop.
+            // Installing, building or configuring is work toward the file, not a read loop. So is
+            // work on a GPU machine: its files come to the workspace at the end.
             firstWriteCommandTurns += 1;
           }
           const investigationAllowance =
@@ -41955,6 +42163,10 @@ Return ONLY a JSON object:
         });
       }
 
+      // The step waits for an event, so what it still owes is not a failure: the plan pauses now and
+      // the step goes on afterwards (pausePlanForEventWait).
+      if (stepFailed && this.daemon.isWaitingForEvent?.(this.task.id) === true) return;
+
       const stepFailureCode = stepFailed
         ? ((lastFailureReason === lastToolErrorReason ? lastToolFailureCode : undefined) ??
           classifyStepFailure(lastFailureReason))
@@ -42026,9 +42238,15 @@ Return ONLY a JSON object:
         }
         const isNonBlockingVerificationFailure =
           this.getVerificationState().nonBlockingVerificationFailedStepIds.has(step.id);
+        if (
+          isVerificationRecheckStepDescription(step.description) &&
+          isBlockingVerificationVerdict(finalAssistantText)
+        ) {
+          this.markRepairRefutedByRecheck(step, extractVerificationFindings(finalAssistantText));
+        }
         const verificationRepairScheduled =
           !isNonBlockingVerificationFailure &&
-          this.maybeScheduleVerificationRepair({
+          (await this.maybeScheduleVerificationRepair({
             step,
             verdictText: finalAssistantText,
             failureReason: String(lastFailureReason || ""),
@@ -42036,7 +42254,7 @@ Return ONLY a JSON object:
             stepLoopBudgetStopped: Boolean(stepLoopBudgetStopReason),
             inPlaceRetryCouldEdit:
               verificationRewindAlreadyAttempted && this.getEffectiveTaskDomain() === "code",
-          });
+          }));
 
         const isRecoveryStep = this.isRecoveryPlanStep(step);
         const capabilityRecoveryRequested =
@@ -42370,6 +42588,10 @@ Return ONLY a JSON object:
         step.status = "completed";
         step.error = undefined;
         step.completedAt = Date.now();
+        if (isVerificationRepairStepDescription(step.description)) {
+          this.verificationRepairReportsByStepId ??= new Map();
+          this.verificationRepairReportsByStepId.set(step.id, finalAssistantText);
+        }
         this.pruneSatisfiedGenericRecoverySteps(step);
         this.persistBestKnownOutcome();
         delete (step as Any).__verificationRewindAttempted;
@@ -42405,6 +42627,72 @@ Return ONLY a JSON object:
       });
       throw error;
     }
+  }
+
+  /**
+   * A step that began to wait for an event (wait_for_event, gpu_job_wait) ends this pass over the
+   * plan: the later steps need what the event brings. The task pauses, and the message about the
+   * event resumes the plan as an answer from the person does.
+   */
+  private pausePlanForEventWait(step: PlanStep): boolean {
+    if (this.cancelled || this.daemon.parkForEventWait?.(this.task.id) !== true) return false;
+    // A step that was judged without the awaited result runs again once it is there.
+    if (step.status !== "completed" && step.status !== "skipped") {
+      step.status = "pending";
+      step.error = undefined;
+      step.completedAt = undefined;
+    }
+    this.waitingForUserInput = true;
+    this.saveConversationSnapshot();
+    return true;
+  }
+
+  /** What this step did before the task paused for an event, when it goes on after that. */
+  private getStepWorkBeforeWait(step: PlanStep): StepWorkBeforeWait | undefined {
+    try {
+      const read = (types: string[]) => this.daemon?.getTaskEvents?.(this.task.id, { types });
+      // Most tasks never wait, and the full history of a long one is large.
+      if (!read(["event_wait_parked"])?.length) return undefined;
+      const events = read(STEP_WAIT_EVENT_TYPES);
+      return findStepWorkBeforeWait(
+        step.id,
+        events.filter((event) => belongsToTaskRun(this.task, event)),
+        new Set([step.id, ...(this.plan?.steps ?? []).map((planned) => planned.id)]),
+      );
+    } catch (error: unknown) {
+      logger.warn(`${this.logTag} Could not read what the step did before its wait:`, error);
+      return undefined;
+    }
+  }
+
+  /** A workspace file the task wrote since then, as proof for a step that goes on after a wait. */
+  private findFileWrittenSince(since: number): MutationEvidence | null {
+    for (const event of this.getWorkspaceMutationEventsSince(since)) {
+      const { eventType, reportedPath, eventTimestamp } = this.getWorkspaceMutationEventPath(event);
+      const evidence =
+        reportedPath &&
+        this.buildObservedMutationEvidence({
+          canonicalToolName: "run_command",
+          reportedPath,
+          thresholdMs: since,
+          observedEventType: eventType,
+          observedEventTimestamp: eventTimestamp,
+        });
+      if (evidence) return evidence;
+    }
+    return null;
+  }
+
+  /**
+   * A message to a paused task is worked on before its plan goes on. With no step left to run,
+   * the reply is the task's answer: without this the task would end with what it said before it
+   * paused.
+   */
+  private recordAnswerOfResumedPlan(messages: LLMMessage[]): void {
+    const steps = this.plan?.steps ?? [];
+    const done = steps.every((step) => step.status === "completed" || step.status === "skipped");
+    const answered = steps.filter((step) => !this.isVerificationStep(step)).at(-1);
+    if (done && answered) this.recordAssistantOutput(messages, answered);
   }
 
   private async resumeAfterPause(): Promise<void> {
@@ -47592,6 +47880,12 @@ Return ONLY a JSON object:
       }
 
       if (shouldResumeAfterFollowup && this.plan) {
+        // It began to wait for another event: the plan goes on when that one arrives.
+        if (this.daemon.parkForEventWait?.(this.task.id) === true) {
+          this.waitingForUserInput = true;
+          return;
+        }
+        if (hasProvidedTextResponse) this.recordAnswerOfResumedPlan(messages);
         resumeAttempted = true;
         await this.resumeAfterPause();
         return;

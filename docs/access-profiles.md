@@ -44,7 +44,9 @@ tool or MCP server) and allows saving a rule for it, the card also offers
 rule for that scope, so the same request in this workspace no longer asks. The rule
 is saved only after the decision passes the same checks as **Allow once**, and
 never for task-scoped consent or an exact-write review. Remove it from the
-workspace-local rules in the permission settings.
+workspace-local rules in the permission settings. For a picture or PDF pages the saved rule is wider
+than the request: it covers [all of them in this workspace](permission-system.md#looking-at-pictures-and-pdf-pages),
+and the card says so.
 
 A command rule covers the saved command and the same command with more arguments:
 a rule for `git status` covers `git status --short`, but not `git statusx`, and not a
@@ -59,11 +61,12 @@ approval without a standing grant. See [Private browser credentials and checkout
 Full access is still subject to hard guardrails, protected operating-system
 paths, administrator policy, and explicit export/location/credential consent.
 Its `never` approval policy does not open a consent dialog: an operation that
-needs missing authority is denied. Two exports to the model provider are the
-exception and still ask when you can answer in the app: visual file analysis,
-and reading one of your terminal tabs (`read_terminal`, once per tab for the
-task; see [Terminal Tabs](terminal-tabs.md#your-own-tabs)). Full access is not
-a promise that every native operation will be allowed.
+needs missing authority is denied. Three uses are the exception and still ask
+when you can answer in the app: visual file analysis, reading one of your
+terminal tabs (`read_terminal`, once per tab for the task; see
+[Terminal Tabs](terminal-tabs.md#your-own-tabs)), and using a GPU machine (once
+per machine for the task; see [Cloud GPU machines](cloud-gpu.md#use-it-in-a-task)).
+Full access is not a promise that every native operation will be allowed.
 
 Connected MCP tools are available to the agent without mentioning MCP, a server
 name, or an exact tool name. Their approval policy is independent of blanket

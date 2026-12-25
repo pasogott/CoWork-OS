@@ -15,10 +15,10 @@ import {
   type ComputerUseAutomationSettings,
 } from "../../../shared/computer-use-contract";
 import {
-  ANALYZE_IMAGE_AUTO_APPROVE_KEY,
   RUN_COMMAND_AUTO_APPROVE_KEY,
   RUN_COMMAND_RM_AUTO_APPROVE_KEY,
   withSafeCommandAutoApprove,
+  withVisualAnalysisAutoApprove,
 } from "../../../shared/command-auto-approve";
 
 const log = createLogger("BuiltinSettings");
@@ -175,6 +175,16 @@ const TOOL_CATEGORIES: Record<string, keyof BuiltinToolsSettings["categories"]> 
   pact_discover: "webfetch",
   pact_send_message: "webfetch",
   pact_get_conversation: "webfetch",
+  // GPU machines over SSH: turned off with the other tools that reach outside this computer.
+  gpu_machines: "webfetch",
+  gpu_run_command: "webfetch",
+  gpu_upload: "webfetch",
+  gpu_download: "webfetch",
+  gpu_preview: "webfetch",
+  gpu_job_start: "webfetch",
+  gpu_job_status: "webfetch",
+  gpu_job_wait: "webfetch",
+  gpu_job_stop: "webfetch",
   box_action: "webfetch",
   onedrive_action: "webfetch",
   google_drive_action: "webfetch",
@@ -630,13 +640,11 @@ export class BuiltinToolsSettingsManager {
   }
 
   /**
-   * Switch standing consent for analyze_image on or off
+   * Switch standing consent for looking at pictures and PDF pages on or off
    */
-  static setImageAnalysisAutoApprove(enabled: boolean): void {
+  static setVisualAnalysisAutoApprove(enabled: boolean): void {
     const settings = this.loadSettings();
-    const toolAutoApprove = { ...settings.toolAutoApprove };
-    if (enabled) toolAutoApprove[ANALYZE_IMAGE_AUTO_APPROVE_KEY] = true;
-    else delete toolAutoApprove[ANALYZE_IMAGE_AUTO_APPROVE_KEY];
+    const toolAutoApprove = withVisualAnalysisAutoApprove(settings.toolAutoApprove, enabled);
     this.saveSettings({ ...settings, toolAutoApprove });
   }
 

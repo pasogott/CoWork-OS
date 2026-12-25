@@ -44,7 +44,15 @@ import {
   extractDomainFromUrl,
   extractUrlFromToolInput,
 } from "../security/export-permission-context";
-import { isExplicitExportConsentRequest } from "../visual-consent-policy";
+import {
+  isExplicitExportConsentRequest,
+  isGpuMachineConsentRequest,
+} from "../visual-consent-policy";
+import {
+  isStandingVisualConsent,
+  standingVisualConsentApplies,
+  withVisualConsentCoverage,
+} from "./visual-standing-consent";
 import {
   isLikelyNetworkShellCommand,
   maskShellDataArguments,
@@ -307,7 +315,8 @@ const SKILL_STORAGE_TARGET_KEYS = [
 
 export class PermissionEngine {
   static evaluate(request: PermissionEngineRequest): PermissionEvaluationResult {
-    return this.withSkillStorageApproval(request, this.evaluateRequest(request));
+    const result = this.withSkillStorageApproval(request, this.evaluateRequest(request));
+    return { ...result, suggestions: withVisualConsentCoverage(request, result.suggestions) };
   }
 
   private static evaluateRequest(request: PermissionEngineRequest): PermissionEvaluationResult {
@@ -360,7 +369,9 @@ export class PermissionEngine {
       });
     }
 
-    const matchedRule = this.findBestRule(request.rules, facts);
+    // A named profile decides on its own terms; without one, Plan mode refuses every export.
+    const planModeDecides = request.mode === "plan" && !useNamedBoundary;
+    const matchedRule = this.findBestRule(request, facts, planModeDecides);
     // A connector with the person's own rules: a saved "allow" (say, an earlier Always allow)
     // doesn't skip checking a call that can change something against those rules.
     const connectorRulesCheck = this.connectorRulesNeedCheck(request, profile);
@@ -434,7 +445,22 @@ export class PermissionEngine {
       return this.withAccessProfileApprovalPolicy(request, facts, profileDecision);
     }
 
-    const modeDecision = this.evaluateModeDefaults(request.mode, facts);
+    let modeDecision = this.evaluateModeDefaults(request.mode, facts);
+    // Older tasks without an access profile can run in a mode that never asks. The first use of
+    // a GPU machine still does, as it does under Full access.
+    if (
+      modeDecision.decision === "allow" &&
+      isGpuMachineConsentRequest(facts.toolName, request.approvalType)
+    ) {
+      modeDecision = {
+        decision: "ask",
+        reason: {
+          type: "mode",
+          mode: request.mode,
+          summary: "Using a GPU machine requires explicit consent once per task, in every mode.",
+        },
+      };
+    }
     const shouldFallback =
       modeDecision.decision === "deny" &&
       request.denyState &&
@@ -846,8 +872,9 @@ export class PermissionEngine {
     const profile = this.getRuntimeAccessProfile(request);
     const never = profile?.approval === "never";
     // Visual analysis and read_terminal send local content to the selected model
-    // provider. Keep explicit consent, including in Full access: a desktop task can
-    // ask the user, while a headless task without an approval channel remains blocked.
+    // provider, and the GPU machine tools to another computer. Keep explicit consent,
+    // including in Full access: a desktop task can ask the user, while a headless task
+    // without an approval channel remains blocked.
     const exportConsent = isExplicitExportConsentRequest(facts.toolName, request.approvalType);
     const deniedByNever = never && result.decision === "ask" && !exportConsent;
     const decision = deniedByNever ? "deny" : result.decision;
@@ -1798,11 +1825,18 @@ export class PermissionEngine {
   }
 
   private static findBestRule(
-    rules: PermissionRule[],
+    request: PermissionEngineRequest,
     facts: PermissionFacts,
+    planModeDecides: boolean,
   ): PermissionRule | undefined {
-    const candidates = rules
-      .filter((rule) => this.ruleMatches(rule, facts))
+    let matching = request.rules.filter((rule) => this.ruleMatches(rule, facts));
+    if (
+      matching.some(isStandingVisualConsent) &&
+      (planModeDecides || !standingVisualConsentApplies(request))
+    ) {
+      matching = matching.filter((rule) => !isStandingVisualConsent(rule));
+    }
+    const candidates = matching
       .map((rule) => ({
         rule: {
           ...rule,
