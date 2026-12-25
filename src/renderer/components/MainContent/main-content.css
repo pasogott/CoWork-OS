@@ -3842,7 +3842,7 @@
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  gap: 10px;
+  gap: 8px;
   overflow: visible;
   border-radius: 0;
   width: 100%;
@@ -3852,8 +3852,8 @@
   border: none;
   background: transparent;
   color: var(--color-text-muted);
-  font-family: var(--font-ui);
-  font-size: 13px;
+  font-family: var(--cw-transcript-font);
+  font-size: var(--cw-transcript-activity-size);
   font-weight: 400;
   text-align: left;
 }
@@ -5286,8 +5286,8 @@ button.collab-timeline-thought-agent:hover {
 }
 
 .action-block-kind-icon svg {
-  width: 16px;
-  height: 16px;
+  width: var(--cw-transcript-icon-size);
+  height: var(--cw-transcript-icon-size);
   color: currentColor;
 }
 
@@ -12655,20 +12655,6 @@ button.collab-timeline-thought-agent:hover {
   margin-bottom: 16px;
 }
 
-/* Messages injected by a parent agent stay in the transcript as a distinct
-   handoff row so they are easy to separate from user prompts. */
-.agent-inbound-message {
-  width: min(var(--cw-transcript-measure, 760px), 100%);
-  margin: 0 0 22px;
-  padding: 11px 14px 12px;
-  border: 1px solid color-mix(in srgb, var(--color-accent) 30%, var(--color-border));
-  border-left: 3px solid var(--color-accent);
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--color-accent) 7%, transparent);
-  color: var(--color-text);
-  box-sizing: border-box;
-}
-
 /* Outbound tool acknowledgements are transport receipts, not assistant prose. */
 .agent-outbound-message-receipt {
   width: min(var(--cw-transcript-measure, 760px), 100%);
@@ -12692,57 +12678,6 @@ button.collab-timeline-thought-agent:hover {
 
 .theme-light .agent-outbound-message-receipt {
   background: color-mix(in srgb, var(--color-accent) 5%, #ffffff);
-}
-
-.agent-inbound-message-label {
-  margin-bottom: 5px;
-  color: var(--color-text-muted);
-  font-family: var(--font-ui);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
-}
-
-.agent-inbound-message-receipt {
-  margin: -1px 0 7px;
-  color: var(--color-text-muted);
-  font-family: var(--font-ui);
-  font-size: 11px;
-}
-
-.agent-inbound-message-receipt-queued {
-  color: var(--color-warning, #f59e0b);
-}
-
-.agent-inbound-message-receipt-failed {
-  color: var(--color-danger, #ef4444);
-}
-
-.agent-inbound-message-body {
-  font-family: var(
-    --font-google-sans,
-    "Google Sans Flex",
-    "Google Sans",
-    "Helvetica Neue",
-    Arial,
-    sans-serif
-  );
-  font-size: 15px;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
-}
-
-.agent-inbound-message-body > :first-child {
-  margin-top: 0;
-}
-
-.agent-inbound-message-body > :last-child {
-  margin-bottom: 0;
-}
-
-.theme-light .agent-inbound-message {
-  background: color-mix(in srgb, var(--color-accent) 8%, #ffffff);
 }
 
 .chat-bubble.user-bubble,
@@ -12871,8 +12806,8 @@ button.collab-timeline-thought-agent:hover {
 /* The kind icon and the richer CoWork summary/counts are kept, just demoted
    so the header reads as the reference's single quiet line. */
 .action-block-kind-icon {
-  width: 16px;
-  height: 16px;
+  width: var(--cw-transcript-icon-size);
+  height: var(--cw-transcript-icon-size);
   color: var(--color-text-muted);
 }
 
@@ -13093,7 +13028,7 @@ button.collab-timeline-thought-agent:hover {
 /* --- Agent activity rows ------------------------------------------------ */
 
 .timeline-event.step-feed-card {
-  grid-template-columns: 16px minmax(0, 1fr);
+  grid-template-columns: var(--cw-transcript-icon-size) minmax(0, 1fr);
   gap: 8px;
   padding: 3px 0;
   align-items: start;
@@ -13103,18 +13038,19 @@ button.collab-timeline-thought-agent:hover {
   display: inline-flex;
   align-self: start;
   min-height: 0;
-  height: 21px;
+  /* One line of the title, so the icon is centred on it. */
+  height: calc(var(--cw-transcript-activity-size) * 1.5);
 }
 
 /* As wide as its icon, so it lines up with the icons of the rows that head a group. */
 .timeline-event.step-feed-card .event-indicator {
-  --timeline-indicator-size: 16px;
+  --timeline-indicator-size: var(--cw-transcript-icon-size);
 }
 
 /* Flat glyph, not a bordered chip. */
 .step-feed-card .event-indicator-icon {
-  width: 16px;
-  height: 16px;
+  width: var(--cw-transcript-icon-size);
+  height: var(--cw-transcript-icon-size);
   border: none;
   border-radius: 0;
   background: transparent;
@@ -13131,8 +13067,8 @@ button.collab-timeline-thought-agent:hover {
 
 /* Outranks the density rule that shrinks chip icons. */
 .timeline-event.step-feed-card .event-indicator-icon > svg {
-  width: 16px;
-  height: 16px;
+  width: var(--cw-transcript-icon-size);
+  height: var(--cw-transcript-icon-size);
 }
 
 .step-feed-card .event-header {
@@ -13167,9 +13103,9 @@ button.collab-timeline-thought-agent:hover {
 /* Single quiet line that truncates, with the chevron hugging the text. */
 .step-feed-card .event-title {
   flex: 0 1 auto;
-  font-family: var(--font-ui);
-  font-size: 13.5px;
-  line-height: 1.55;
+  font-family: var(--cw-transcript-font);
+  font-size: var(--cw-transcript-activity-size);
+  line-height: 1.5;
   color: var(--color-text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -14440,46 +14376,6 @@ button.live-plan-subagents:focus-visible {
   font-weight: 600;
 }
 
-.bot-conversation .agent-inbound-message {
-  margin: 0 0 20px;
-  padding: 13px 16px 14px;
-  border: 1px solid color-mix(in srgb, var(--color-accent) 22%, var(--color-border));
-  border-left: 3px solid var(--color-accent);
-  border-radius: 17px 17px 17px 6px;
-  background: color-mix(in srgb, var(--color-accent) 7%, var(--color-bg-primary));
-  box-shadow: 0 1px 1px color-mix(in srgb, var(--color-text) 4%, transparent);
-}
-
-.bot-conversation .agent-inbound-message-label {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin-bottom: 7px;
-  color: var(--color-text-secondary);
-  font-size: 11px;
-  letter-spacing: 0.01em;
-  text-transform: none;
-}
-
-.bot-conversation .agent-inbound-message-label::before {
-  width: 7px;
-  height: 7px;
-  flex: 0 0 7px;
-  border-radius: 50%;
-  background: var(--color-accent);
-  content: "";
-}
-
-/* A known teammate shows its character in place of the dot. */
-.bot-conversation .agent-inbound-message-label.with-avatar::before {
-  content: none;
-}
-
-.bot-conversation .agent-inbound-message-body {
-  font-size: 14px;
-  line-height: 1.58;
-}
-
 .bot-conversation .agent-outbound-message-receipt {
   margin: 0 0 18px;
   padding: 8px 2px;
@@ -15314,7 +15210,8 @@ html.visual-calm .calm-main .prompt-composer-input[data-has-prediction="true"]:e
    Transcript type scale
    User turns, assistant prose and agent activity share one family. User and
    assistant text share the body size; activity rows and the turn header sit
-   one step below, with durations and counts one step below that.
+   one step below, with durations and counts one step below that. An activity
+   row's icon is no taller than its text.
    ========================================================================== */
 
 :root {
@@ -15323,6 +15220,7 @@ html.visual-calm .calm-main .prompt-composer-input[data-has-prediction="true"]:e
   --cw-transcript-body-size: 15px;
   --cw-transcript-activity-size: 14px;
   --cw-transcript-meta-size: 13px;
+  --cw-transcript-icon-size: 13px;
 }
 
 /* Outranks the generic 13px `.chat-message.user-message .chat-bubble` rule. */
