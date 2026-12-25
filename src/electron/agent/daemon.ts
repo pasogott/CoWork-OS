@@ -367,6 +367,8 @@ import {
   formatApprovalWindow,
 } from "./approval-timeouts";
 import { approvalPromptsDisabled, canAnswerInlineApproval } from "./approval-policy";
+import { buildAutoApproveRules } from "./tools/auto-approve-rules";
+import { ruleCouldAllowTool } from "./tools/unreachable-tools";
 import { isExplicitExportConsentRequest } from "./visual-consent-policy";
 import { isHeadlessMode } from "../utils/runtime-mode";
 import { normalizeApprovalActionCard } from "../../shared/approval-action-card";
@@ -818,7 +820,7 @@ function buildStructuredInputSelectionMessage(
       selection = otherText;
     }
 
-    lines.push(`- ${label}: ${truncate(selection || "no selection recorded", 220)}`);
+    lines.push(`- ${label}: ${truncate(selection || "skipped", 220)}`);
   }
 
   return lines.join("\n");
@@ -2476,7 +2478,10 @@ export class AgentDaemon extends EventEmitter {
 
     const agentConfig: AgentConfig = { ...task.agentConfig, botContained: true };
     this.taskRepo.update(task.id, { agentConfig });
-    if (workspaceId !== task.workspaceId) this.updateTaskWorkspace(task.id, workspaceId);
+    if (workspaceId !== task.workspaceId) {
+      this.updateTaskWorkspace(task.id, workspaceId);
+      this.queueManager.followWorkspaceMove(task.id, task.workspaceId, workspaceId);
+    }
     return { ...task, workspaceId, agentConfig };
   }
 
@@ -4110,6 +4115,10 @@ export class AgentDaemon extends EventEmitter {
       const { task: roleAdjustedTask, changed: roleOverridesChanged } =
         this.applyAgentRoleOverrides(teamNormalizedTask);
       const effectiveTask = this.containBotTask(roleAdjustedTask);
+      // The move above is part of this start. Without it, every stale() check below would take
+      // the run for one that something else moved, and drop it.
+      if (effectiveTask.workspaceId !== task.workspaceId)
+        task = { ...task, workspaceId: effectiveTask.workspaceId };
       if (roleOverridesChanged) {
         try {
           this.taskRepo.update(effectiveTask.id, { agentConfig: effectiveTask.agentConfig });
@@ -9364,20 +9373,9 @@ export class AgentDaemon extends EventEmitter {
           }),
         )
       : [];
-    const builtinRules: PermissionRule[] = BuiltinToolsSettingsManager.getToolAutoApprove(
-      "run_command",
-    )
-      ? [
-          {
-            source: "legacy_builtin_settings",
-            effect: "allow",
-            scope: {
-              kind: "tool",
-              toolName: "run_command",
-            },
-          },
-        ]
-      : [];
+    const builtinRules = buildAutoApproveRules((toolName) =>
+      BuiltinToolsSettingsManager.getToolAutoApprove(toolName),
+    );
     const autonomyRules: PermissionRule[] =
       task?.agentConfig?.autonomousMode === true
         ? (task.agentConfig.autoApproveTypes || []).map((approvalType): PermissionRule => ({
@@ -9828,6 +9826,14 @@ export class AgentDaemon extends EventEmitter {
       opts.allowPersistence !== false,
     );
     return result.evaluation;
+  }
+
+  /** Whether a saved rule could allow some call to this tool, such as one browser domain. */
+  async couldRuleAllowTool(taskId: string, toolName: string): Promise<boolean> {
+    const task = this.getTaskWithTransientAgentConfig(this.taskRepo.findById(taskId));
+    const workspace = task ? this.getEffectiveWorkspaceForTask(taskId) : undefined;
+    const rules = await this.buildPermissionRules(taskId, task, workspace);
+    return rules.some((rule) => ruleCouldAllowTool(rule, toolName));
   }
 
   /** Honor effective Full access for routine app consent, while rechecking policy. */
@@ -12944,6 +12950,19 @@ export class AgentDaemon extends EventEmitter {
     await ledger.captureBaseline(taskId, workspaceRoot, candidatePath, {
       isolatedWorktree: Boolean(task?.worktreePath),
     });
+  }
+
+  /** Count the changes a shell command makes to the files it names; call the result afterwards. */
+  async trackCommandFiles(
+    taskId: string,
+    candidatePaths: string[],
+  ): Promise<(() => Promise<void>) | undefined> {
+    const task = this.taskRepo.findById(taskId);
+    // A task in its own worktree is counted from the Git diff.
+    if (!task || task.worktreePath) return undefined;
+    const workspaceRoot = this.workspaceRepo.findById(task.workspaceId)?.path;
+    if (!workspaceRoot) return undefined;
+    return this.taskMutationLedger?.trackCommandFiles(taskId, workspaceRoot, candidatePaths);
   }
 
   /**
@@ -20370,10 +20389,11 @@ export class AgentDaemon extends EventEmitter {
         : options?.queuedFollowUp || options?.messageSource === "agent"
           ? "queued"
           : "user";
+    let admittedTask = storedTask;
     const assertRunCurrent = () => {
       if (this.shutdownRequested || this.interruptedDiscards?.has(taskId))
         throw new Error("The session is stopping.");
-      assertFollowUpAdmission(storedTask, this.taskRepo.findById(taskId), mode);
+      assertFollowUpAdmission(admittedTask, this.taskRepo.findById(taskId), mode);
     };
     const assertStillAdmitted = () => {
       options?.admissionGuard?.();
@@ -20457,9 +20477,11 @@ export class AgentDaemon extends EventEmitter {
       this.taskRepo.update(taskId, { agentConfig: overrideResult.task.agentConfig });
     }
     const { task: roleAdjustedTask } = this.applyAgentRoleOverrides(overrideResult.task);
-    const persistentWorkerRoleBoundary = normalizeWorkerRoleTaskConfig(
-      this.containBotTask(roleAdjustedTask),
-    );
+    const containedTask = this.containBotTask(roleAdjustedTask);
+    // This turn moved the task itself, so its later admission checks expect the new workspace.
+    if (containedTask.workspaceId !== admittedTask.workspaceId)
+      admittedTask = { ...admittedTask, workspaceId: containedTask.workspaceId };
+    const persistentWorkerRoleBoundary = normalizeWorkerRoleTaskConfig(containedTask);
     const taskWithFollowUpOverride = effectiveOptions?.agentConfigOverride
       ? {
           ...persistentWorkerRoleBoundary.task,

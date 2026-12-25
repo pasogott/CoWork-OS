@@ -18,12 +18,34 @@ import {
   hasVerificationEvidence,
   getBestFinalResponseCandidate,
   parseVerificationProtocolOutcome,
+  readVerificationReply,
   responseDirectlyAddressesPrompt,
   responseHasDecisionSignal,
   responseIsStructuredRecommendation,
   responseLooksOperationalOnly,
   responseHasExecutionReportEvidenceSignal,
 } from "../executor-completion-utils";
+
+describe("a sample command's redirect", () => {
+  const elf =
+    "Write me a program extract.js that, when run with `node extract.js /app/a.out > out.json` " +
+    "will extract memory values from the binary and output them as a JSON object.";
+
+  it("is not a requested output file", () => {
+    expect(extractExplicitOutputRequirements("Task", elf).paths).toEqual([]);
+    expect(extractExplicitOutputExtensions("Task", elf)).toEqual([]);
+  });
+
+  it("still keeps a file the user asks us to save", () => {
+    const prompt = `${elf} Also save your notes to notes.md.`;
+    expect(extractExplicitOutputExtensions("Task", prompt)).toEqual([".md"]);
+  });
+
+  it("keeps a redirect the user asks us to run", () => {
+    const prompt = "Run the importer and save its output to out.json.";
+    expect(extractExplicitOutputExtensions("Task", prompt)).toEqual([".json"]);
+  });
+});
 
 describe("verification of referenced material", () => {
   it.each([
@@ -515,7 +537,11 @@ describe("TaskExecutor completion contract integration", () => {
     (filename) => {
       expect(
         extractExplicitOutputRequirements("", "Read prior.csv and create " + filename),
-      ).toEqual({ extensions: [".pdf"], paths: ["Q4 Analysis.pdf"] });
+      ).toEqual({
+        extensions: [".pdf"],
+        paths: ["Q4 Analysis.pdf"],
+        alternatives: [],
+      });
     },
   );
 
@@ -832,6 +858,8 @@ describe("TaskExecutor completion contract integration", () => {
       id: "create-and-verify",
       description:
         "Call `create_spreadsheet` exactly once to create attendee-summary.xlsx; if creation succeeds, call `get_file_info` exactly once on the returned path.",
+      outputs: ["attendee-summary.xlsx"],
+      requiredTools: ["create_spreadsheet", "get_file_info"],
       status: "pending",
     };
     const verifyStep: Any = {
@@ -3699,6 +3727,24 @@ describe("parseVerificationProtocolOutcome", () => {
   ])("reads %s as %s", (text, expected) => {
     expect(parseVerificationProtocolOutcome(text)).toBe(expected);
   });
+});
+
+describe("readVerificationReply", () => {
+  it.each([
+    ["OK", "pass", ""],
+    ["**OK**\n\n440 words.", "pass", "440 words."],
+    ["FAIL_BLOCKING\nThe totals are off by 400.", "fail_blocking", "The totals are off by 400."],
+    ["**WARN_NON_BLOCKING** — small font.", "warn_non_blocking", "small font."],
+  ])("splits %j into verdict and findings", (text, verdict, findings) => {
+    expect(readVerificationReply(text)).toEqual({ verdict, findings });
+  });
+
+  it.each(["OK, but the totals are off by 400.", "OK — all good.", "All 12 tests pass.", ""])(
+    "finds no stated verdict in %j",
+    (text) => {
+      expect(readVerificationReply(text)).toBeNull();
+    },
+  );
 });
 
 describe("buildCompletionGuidancePrompt", () => {

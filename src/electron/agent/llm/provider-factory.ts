@@ -57,11 +57,18 @@ import { MoaProvider, type ResolvedMoaSlot } from "./moa-provider";
 import { GitHubCopilotProvider } from "./github-copilot-provider";
 import { isOpenCodeBaseUrl } from "./opencode-go-routing";
 import { SecureSettingsRepository } from "../../database/SecureSettingsRepository";
+import {
+  currentGroqModel,
+  getRetiredGroqModel,
+  GROQ_DEFAULT_MODEL,
+  GROQ_ENTERPRISE_ONLY_LABEL,
+} from "../../../shared/groq-models";
 import { getDiscontinuedKimiModel, KIMI_DEFAULT_MODEL } from "../../../shared/kimi-models";
 import {
   CUSTOM_PROVIDER_CATALOG,
   CUSTOM_PROVIDER_MAP,
   CUSTOM_PROVIDER_IDS,
+  CLAUDE_5_6_MODELS,
   FABLE_5_2_MODEL,
   GEMINI_DEFAULT_MODEL,
   GEMINI_NEON_MODEL,
@@ -1357,6 +1364,7 @@ export class LLMProviderFactory {
     }
 
     this.migrateKimiSettings(settings);
+    this.migrateGroqSettings(settings);
 
     const rawProviderType = String((settings as { providerType?: string }).providerType || "");
     if (rawProviderType === "kimi-coding") {
@@ -1366,6 +1374,34 @@ export class LLMProviderFactory {
     }
 
     this.normalizeProviderFailoverSettings(settings);
+  }
+
+  /**
+   * Groq shut its Llama models down on 2026-08-16, except for enterprise accounts.
+   * A model saved with an API key is a choice that may still work, so it stays and
+   * Settings offers the replacement. Without a key it is only the old default that
+   * saving Settings stored for every provider. Cached lists stop offering the rest,
+   * unless Groq listed them for this account after the shutdown.
+   */
+  static migrateGroqSettings(settings: LLMSettings): void {
+    const groq = settings.groq;
+    if (groq && !groq.apiKey) {
+      for (const key of [
+        "model",
+        "strongModelKey",
+        "cheapModelKey",
+        "automatedTaskModelKey",
+      ] as const) {
+        if (groq[key]) groq[key] = currentGroqModel(groq[key]);
+      }
+    }
+    if (!Array.isArray(settings.cachedGroqModels)) return;
+    settings.cachedGroqModels = settings.cachedGroqModels.filter(
+      (model) =>
+        model?.key === settings.groq?.model ||
+        !getRetiredGroqModel(model?.key) ||
+        String(model.displayName ?? "").endsWith(GROQ_ENTERPRISE_ONLY_LABEL),
+    );
   }
 
   /**
@@ -2854,7 +2890,7 @@ export class LLMProviderFactory {
 
     // For Groq, use the specific model if provided or default
     if (providerType === "groq") {
-      return groqModel || "llama-3.1-8b-instant";
+      return groqModel || GROQ_DEFAULT_MODEL;
     }
 
     // For xAI, use the specific model if provided or default
@@ -3296,6 +3332,7 @@ export class LLMProviderFactory {
           OPENROUTER_MODELS["openai/gpt-6.2-astra"],
           OPENROUTER_MODELS["openai/gpt-6.2-sol"],
           OPENROUTER_MODELS["anthropic/claude-fable-5.2"],
+          ...CLAUDE_5_6_MODELS.map(({ gatewayId }) => OPENROUTER_MODELS[gatewayId]),
         ];
         modelList = [
           ...modelList,
@@ -3512,6 +3549,11 @@ export class LLMProviderFactory {
               description: "Azure Anthropic deployment",
             }))
           : [
+              ...CLAUDE_5_6_MODELS.map(({ id, name }) => ({
+                key: id,
+                displayName: name,
+                description: "Azure Anthropic",
+              })),
               {
                 key: "claude-opus-4-6",
                 displayName: "Claude Opus 4.6",
@@ -3558,6 +3600,11 @@ export class LLMProviderFactory {
                 (model) => !isRetiredAnthropicModelReference(model.key),
               )
             : [
+                ...CLAUDE_5_6_MODELS.map(({ key, shortName, description }) => ({
+                  key,
+                  displayName: shortName,
+                  description,
+                })),
                 {
                   key: "opus-5-5",
                   displayName: "Opus 5.5",
@@ -3589,6 +3636,18 @@ export class LLMProviderFactory {
                   description: "Older Claude 4 model",
                 },
               ];
+        // A list cached before the 5.6 release lacks these models, or holds the bare API id.
+        const missingModels = CLAUDE_5_6_MODELS.filter(
+          (model) => !modelList.some(({ key }) => key === model.key || key === model.id),
+        );
+        modelList = [
+          ...modelList,
+          ...missingModels.map(({ key, shortName, description }) => ({
+            key,
+            displayName: shortName,
+            description,
+          })),
+        ];
         if (!modelList.some(({ key }) => key === FABLE_5_2_MODEL.id)) {
           modelList = [
             ...modelList,
@@ -3606,7 +3665,7 @@ export class LLMProviderFactory {
       }
 
       case "groq": {
-        const currentModel = settings.groq?.model || "llama-3.1-8b-instant";
+        const currentModel = settings.groq?.model || GROQ_DEFAULT_MODEL;
         const modelList =
           settings.cachedGroqModels && settings.cachedGroqModels.length > 0
             ? settings.cachedGroqModels
@@ -4031,7 +4090,7 @@ export class LLMProviderFactory {
     //  [region.]anthropic.claude-<family>-<version>[-date][-vN:M]
     //  [region.]anthropic.claude-<version>-<family>[-date][-vN:M]
     const idMatch = raw.match(
-      /^(?:(us|eu|ap[\w-]*|sa|global)\.)?anthropic\.claude-(.+?)(?:-\d{8,})?(?:-v\d+:\d+)?$/i,
+      /^(?:(us-gov|us|eu|ap[\w-]*|au|jp|ca|in|sa|global)\.)?anthropic\.claude-(.+?)(?:-\d{8,})?(?:-v\d+:\d+)?$/i,
     );
     if (!idMatch) return null;
 
@@ -4307,6 +4366,11 @@ export class LLMProviderFactory {
     );
 
     const defaultModels = [
+      ...CLAUDE_5_6_MODELS.map(({ key, shortName, description }) => ({
+        id: key,
+        displayName: shortName,
+        description,
+      })),
       {
         id: "opus-5-5",
         displayName: "Opus 5.5",
@@ -4448,6 +4512,11 @@ export class LLMProviderFactory {
         id: `openai/${id}`,
         name,
         context_length: 1_050_000,
+      })),
+      ...CLAUDE_5_6_MODELS.map(({ gatewayId, name }) => ({
+        id: gatewayId,
+        name,
+        context_length: 1_000_000,
       })),
       {
         id: OPENROUTER_MODELS["anthropic/claude-fable-5.2"].id,
@@ -4717,10 +4786,10 @@ export class LLMProviderFactory {
       }),
     );
 
-    const defaultModels = [
-      { id: "llama-3.1-8b-instant", name: "Llama 3.1 8B Instant" },
-      { id: "llama-3.3-70b-versatile", name: "Llama 3.3 70B Versatile" },
-    ];
+    const defaultModels = Object.values(GROQ_MODELS).map((model) => ({
+      id: model.id,
+      name: model.displayName,
+    }));
 
     if (!key) {
       return defaultModels;
@@ -4734,7 +4803,12 @@ export class LLMProviderFactory {
         groqApiKey: key,
         groqBaseUrl: resolvedBaseUrl,
       });
-      return await provider.getAvailableModels();
+      const models = await provider.getAvailableModels();
+      return models.map((model) =>
+        getRetiredGroqModel(model.id)?.enterpriseOnly
+          ? { ...model, name: `${model.name} ${GROQ_ENTERPRISE_ONLY_LABEL}` }
+          : model,
+      );
     } catch (error: Any) {
       console.error("Failed to fetch Groq models:", error);
       return defaultModels;

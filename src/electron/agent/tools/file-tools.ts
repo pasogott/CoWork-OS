@@ -10,6 +10,7 @@ import { getAutomationRuntime } from "../../automation/AutomationRuntime";
 import { openDocumentArchive, readDocumentArchiveBuffer } from "../../security/document-archive";
 import { ARTIFACT_FINDING_LIMIT, describeArtifactFinding } from "../../../shared/artifact-review";
 import { inspectOfficeArtifact } from "./office-artifact-inspection";
+import { BINARY_CHECK_BYTES, looksBinary } from "./looks-binary";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "fs/promises";
 import * as fsSync from "fs";
@@ -23,6 +24,7 @@ import {
 } from "../../../shared/types";
 import { countLineChanges } from "../../../shared/line-change-stats";
 import { AgentDaemon } from "../daemon";
+import { IMAGE_FILE_EXTENSION_REGEX } from "../executor-helpers";
 import { GuardrailManager } from "../../guardrails/guardrail-manager";
 import {
   checkProjectAccess,
@@ -105,6 +107,8 @@ function utf8CompleteLength(buffer: Buffer, length: number): number {
 interface WriteFileOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Records that a reviewed write is still waiting for its approval, across a restart. */
+  approvalBarrier?: { hold: () => Promise<void>; release: () => Promise<void> };
 }
 
 interface ResolvedFilesystemPath {
@@ -1578,6 +1582,18 @@ export class FileTools {
       let content = "";
       let deliveredBytes = 0;
       try {
+        // Binary bytes decoded as text tell the model nothing and fill its context.
+        const head = Buffer.alloc(Math.min(BINARY_CHECK_BYTES, stats.size));
+        const { bytesRead } = await fileHandle.read(head, 0, head.length, 0);
+        if (looksBinary(head.subarray(0, bytesRead))) {
+          throw new Error(
+            `"${path.basename(fullPath)}" is a binary file (${stats.size} bytes), not text, so read_file cannot show it. ` +
+              (IMAGE_FILE_EXTENSION_REGEX.test(fullPath)
+                ? "Use analyze_image if you have it, or a command-line program that can decode images. "
+                : "Use a tool made for this kind of file if you have one, or a command-line program that can decode it. ") +
+              "If neither can open it, say so instead of guessing what it contains.",
+          );
+        }
         if (bytesToRead > 0) {
           const buffer = Buffer.alloc(bytesToRead);
           const readRes = await fileHandle.read(buffer, 0, bytesToRead, start);
@@ -2078,6 +2094,7 @@ export class FileTools {
         };
         if (typeof this.daemon.requestResponsibilityActionApproval !== "function")
           throw new Error("Exact reviewed write approval is unavailable.");
+        await options.approvalBarrier?.hold();
         const approval = await this.daemon.requestResponsibilityActionApproval(
           this.taskId,
           reviewPayload,
@@ -2085,6 +2102,8 @@ export class FileTools {
         );
         if (!approval)
           throw new Error("The proposed write was not approved for this exact operation.");
+        // Before the first effect below, so an interruption from here on counts as uncertain.
+        await options.approvalBarrier?.release();
         reviewedExecution = {
           approvalId: approval.approvalId,
           requestRevisionHash: approval.requestRevisionHash,

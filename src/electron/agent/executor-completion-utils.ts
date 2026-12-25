@@ -127,6 +127,45 @@ export function parseVerificationProtocolOutcome(
     : null;
 }
 
+/** True for "OK" with nothing after it. "OK, but the totals are off" is not a plain pass. */
+export function isPlainVerificationOk(text: string): boolean {
+  return /^[*_`#>\s]*ok[*_`\s.!]*$/i.test(String(text || ""));
+}
+
+/**
+ * Splits a check's reply into its stated verdict and the findings below it. "OK" states a pass
+ * only when it stands alone on the first line; "OK, but the totals are off" states no verdict.
+ */
+export function readVerificationReply(text: string): {
+  verdict: NonNullable<ReturnType<typeof parseVerificationProtocolOutcome>>;
+  findings: string;
+} | null {
+  const [firstLine = "", ...rest] = String(text || "")
+    .trim()
+    .split("\n");
+  if (isPlainVerificationOk(firstLine)) {
+    return { verdict: "pass", findings: rest.join("\n").trim() };
+  }
+  const verdict = parseVerificationProtocolOutcome(text);
+  if (!verdict || verdict === "pass") return null;
+  const findings = String(text)
+    .trim()
+    .replace(/^[*_`#>\s]*[A-Z_]+[*_`]*[\s:\u2014\u2013-]*/i, "")
+    .trim();
+  return { verdict, findings };
+}
+
+/** The reply format for a verification step. The findings feed the final message to the user. */
+export const VERIFICATION_REPLY_GUIDANCE = `INTERNAL VERIFICATION RESPONSE (REQUIRED): The first line of your final response is one of these words, alone:
+- OK: every check passed.
+- WARN_NON_BLOCKING: only optional or cosmetic issues remain.
+- PENDING_USER_ACTION: only the user can do what is left, such as signing in. A tool you lack is not a user action.
+- FAIL_BLOCKING: a check failed or could not be carried out.
+Judge the condition the user asked to have verified, even if this step words it differently. If that condition does not hold, the check failed, also when the output reports the mismatch correctly.
+Below it, write at most three short lines in plain words, without folder paths. They are used in the message to the user.
+- After OK, give the figures you measured (counts, totals, test results).
+- After any other word, start with the problem itself ("The totals do not match: 900 against 1300") or with what the user has to do. Leave out what passed.`;
+
 export function normalizePromptForContracts(taskPrompt: string): string {
   // Other agents' quoted outputs are evidence, not requirements of this task.
   const raw = stripEmbeddedAgentOutputs(String(taskPrompt || ""));
@@ -365,15 +404,17 @@ export function promptRequestsCanvasArtifactOutput(taskTitle: string, taskPrompt
 export function promptIsMultiFileWebAppCreation(prompt: string): boolean {
   const normalized = typeof prompt === "string" ? prompt : String(prompt || "");
   const creationVerb = String.raw`(?:create|make|develop|write|build out|scaffold|set up|implement|build(?!\s+status\b))`;
-  const webAppTarget = String.raw`(?:web\s+app|webapp|react\s+app|next\.?js\s+app|nextjs\s+app|vue\s+app|vite\s+app|svelte\s+app|angular\s+app|frontend|website|site|dashboard|portal|ui|interface|single-page\s+app|spa)`;
+  const webAppTarget = String.raw`(?:web\s+app|webapp|react\s+app|next\.?js\s+app|nextjs\s+app|vue\s+app|vite\s+app|svelte\s+app|angular\s+app|frontend|website|site|dashboard|portal|ui|user\s+interface|single-page\s+app|spa)`;
   const frameworkTarget = String.raw`(?:react|vue|svelte|next\.?js|nextjs|vite|angular)`;
+  // "interface" alone is a code interface as often as a screen ("implement the
+  // provided BaseTerminal interface"), so only "user interface" counts.
 
   const directCreation = new RegExp(
     String.raw`\b${creationVerb}\b[\s\S]{0,60}\b(?:a|an|the|new|simple|full|working|interactive|production-ready|polished|responsive)?\s*${webAppTarget}\b`,
     "i",
   ).test(normalized);
   const frameworkCreation = new RegExp(
-    String.raw`\b${creationVerb}\b[\s\S]{0,60}\b${frameworkTarget}\b[\s\S]{0,40}\b(?:app|application|site|website|dashboard|frontend|ui|interface)\b`,
+    String.raw`\b${creationVerb}\b[\s\S]{0,60}\b${frameworkTarget}\b[\s\S]{0,40}\b(?:app|application|site|website|dashboard|frontend|ui|user\s+interface)\b`,
     "i",
   ).test(normalized);
   const scaffoldCreation = new RegExp(
@@ -514,6 +555,13 @@ export function extractExplicitOutputRequirements(taskTitle: string, taskPrompt:
     let pathMatch = pathPattern.exec(clause);
     while (pathMatch) {
       const prefix = clause.slice(0, pathMatch.index);
+      // A path a sample command only redirects into shows how to run the
+      // deliverable ("run it with `node extract.js a.out > out.json`"); the file
+      // that run would write is the reader's, not one we were asked to save.
+      // A quoted span holding such a command is matched whole, so test both.
+      const quotedSpan = pathMatch[1] ?? "";
+      const redirectedByExample =
+        (/>>?\s*$/.test(prefix) && /`[^`\n]*$/.test(prefix)) || />>?\s/.test(quotedSpan);
       // A path after an input/source cue belongs to the source material, not
       // the requested deliverable ("create report from notes.txt", "write a
       // summary of README.md"). A path right after "as"/"to"/"into"/"at" is
@@ -522,12 +570,13 @@ export function extractExplicitOutputRequirements(taskTitle: string, taskPrompt:
         prefix,
       );
       if (
-        namesDestination ||
-        // Extension dots may sit in between: "from scene-1.png and clip-1.mp4"
-        // cites both files as sources.
-        !/\b(?:read|from|based\s+on|using|input|source|original|prior|previous|include|including|of|about|for)\b(?:[^.!?\n]|\.(?=[A-Za-z0-9])){0,60}$/i.test(
-          prefix,
-        )
+        !redirectedByExample &&
+        (namesDestination ||
+          // Extension dots may sit in between: "from scene-1.png and clip-1.mp4"
+          // cites both files as sources.
+          !/\b(?:read|from|based\s+on|using|input|source|original|prior|previous|include|including|of|about|for)\b(?:[^.!?\n]|\.(?=[A-Za-z0-9])){0,60}$/i.test(
+            prefix,
+          ))
       ) {
         const filename = pathMatch[1] ?? pathMatch[0];
         const ext = path.extname(filename).toLowerCase();
@@ -555,7 +604,34 @@ export function extractExplicitOutputRequirements(taskTitle: string, taskPrompt:
     extensions.add(".mp4");
   }
 
-  return { extensions: [...extensions], paths: [...paths] };
+  return {
+    extensions: [...extensions],
+    paths: [...paths],
+    alternatives: findPathAlternatives(prompt, [...paths]),
+  };
+}
+
+/** Groups of requested files where one is enough: "a.txt or b.txt", "a.txt, b.txt or c.txt". */
+function findPathAlternatives(prompt: string, paths: string[]): string[][] {
+  const places = paths
+    .map((file) => ({ file, start: prompt.indexOf(file) }))
+    .sort((a, b) => a.start - b.start);
+  const groups: string[][] = [];
+  let list: string[] = [];
+  for (const [index, { file, start }] of places.entries()) {
+    list.push(file);
+    const next = places[index + 1];
+    const joint = next ? prompt.slice(start + file.length, next.start) : "";
+    const bare = joint.replace(/["'`“”‘’\s]/g, "").toLowerCase();
+    if (bare === ",") continue;
+    if (bare === "or" || bare === ",or") {
+      // "a, b or c" is one choice; keep collecting in case of "a or b or c".
+      groups.push(list);
+      continue;
+    }
+    list = [];
+  }
+  return [...new Set(groups)];
 }
 
 /**
@@ -665,7 +741,7 @@ export function detectReadOnlyConstraint(prompt: string): boolean {
   // Scoped ("any other files") or partial ("do not delete any files")
   // prohibitions attached to a requested change are not read-only.
   const hasNegatedFileOperationList =
-    /\b(?:do\s+not|don'?t|must\s+not|should\s+not|never)\s+(?:create|write|edit|modify|move|delete|remove|rename|access|touch)(?:(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)(?:create|write|edit|modify|move|delete|remove|rename|access|touch))*\s+(?:any\s+)?(?:files?|directories|folders?|paths?)\b/.test(
+    /\b(?:do\s+not|don'?t|must\s+not|should\s+not|never)\s+(?:create|write|edit|modify|change|move|delete|remove|rename|access|touch)(?:(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)(?:create|write|edit|modify|move|delete|remove|rename|access|touch))*\s+(?:any\s+)?(?:files?|directories|folders?|paths?)\b/.test(
       lower,
     );
   const requestsChangeOutsideProhibition =

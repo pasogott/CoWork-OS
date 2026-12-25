@@ -14,6 +14,12 @@ import {
   normalizeNativeComputerUseMode,
   type ComputerUseAutomationSettings,
 } from "../../../shared/computer-use-contract";
+import {
+  ANALYZE_IMAGE_AUTO_APPROVE_KEY,
+  RUN_COMMAND_AUTO_APPROVE_KEY,
+  RUN_COMMAND_RM_AUTO_APPROVE_KEY,
+  withSafeCommandAutoApprove,
+} from "../../../shared/command-auto-approve";
 
 const log = createLogger("BuiltinSettings");
 
@@ -518,6 +524,17 @@ export class BuiltinToolsSettingsManager {
   }
 
   /**
+   * Whether auto-approved shell commands include `rm`. Only the CLI command grants this; the
+   * desktop switch covers non-destructive commands.
+   */
+  static getRmAutoApprove(): boolean {
+    return (
+      this.getToolAutoApprove(RUN_COMMAND_AUTO_APPROVE_KEY) &&
+      this.getToolAutoApprove(RUN_COMMAND_RM_AUTO_APPROVE_KEY)
+    );
+  }
+
+  /**
    * Get run_command approval mode
    */
   static getRunCommandApprovalMode(): RunCommandApprovalMode {
@@ -600,6 +617,27 @@ export class BuiltinToolsSettingsManager {
       settings.toolOverrides[toolName] = override;
     }
     this.saveSettings(settings);
+  }
+
+  /**
+   * Switch auto-approval of shell commands, `rm` included, on or off
+   */
+  static setCommandAutoApprove(enabled: boolean): void {
+    const settings = this.loadSettings();
+    const toolAutoApprove = withSafeCommandAutoApprove(settings.toolAutoApprove, enabled);
+    if (enabled) toolAutoApprove[RUN_COMMAND_RM_AUTO_APPROVE_KEY] = true;
+    this.saveSettings({ ...settings, toolAutoApprove });
+  }
+
+  /**
+   * Switch standing consent for analyze_image on or off
+   */
+  static setImageAnalysisAutoApprove(enabled: boolean): void {
+    const settings = this.loadSettings();
+    const toolAutoApprove = { ...settings.toolAutoApprove };
+    if (enabled) toolAutoApprove[ANALYZE_IMAGE_AUTO_APPROVE_KEY] = true;
+    else delete toolAutoApprove[ANALYZE_IMAGE_AUTO_APPROVE_KEY];
+    this.saveSettings({ ...settings, toolAutoApprove });
   }
 
   /**

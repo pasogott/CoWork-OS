@@ -15,6 +15,7 @@ import {
   getLifecycleHooksService,
   type HookRun,
 } from "../../lifecycle-hooks/LifecycleHooksService";
+import { PLAN_STEP_FIELD_SCHEMA } from "../plan-step-fields";
 import { mayChangeWorkspace } from "../executor-finish-hooks";
 import { connectorRulesForModel, normalizeConnectorRules } from "../../../shared/connector-rules";
 import { describeToolApprovalRequest } from "../tool-approval-description";
@@ -368,6 +369,7 @@ import { applyMeshyToolResult } from "../../meshy/meshy-tool-results";
 import { getMeshyService } from "../../meshy/meshy-service";
 import { getNumbatService } from "../../security/numbat";
 import { approvalPromptsDisabled, canAnswerInlineApproval } from "../approval-policy";
+import { findUnreachableTools, isUnreachableTool } from "./unreachable-tools";
 import {
   getResponsibilityActionReviewContext,
   responsibilityWriteReviewTarget,
@@ -1089,6 +1091,7 @@ export class ToolRegistry {
         executionEnvironment,
         botWorksOn: this.currentBotWorksOn() ?? null,
         headless: isHeadlessMode(),
+        unreachableTools: Array.from(this.unreachableTools ?? []).sort(),
         deepWorkMode: this._deepWorkMode,
         builtinSettings,
         chronicleSettings: ChronicleSettingsManager.loadSettings(),
@@ -1765,6 +1768,40 @@ export class ToolRegistry {
     }
   }
 
+  /** Tools whose consent nobody can give in this task; see unreachable-tools.ts. */
+  private unreachableTools: ReadonlySet<string> = new Set();
+
+  /**
+   * Work out again which tools this task could never run. Only the offered list changes: a call
+   * that names one anyway still goes through the policy pipeline and gets its refusal.
+   */
+  async refreshUnreachableTools(): Promise<void> {
+    const daemon = this.daemon as Any;
+    let unreachable: ReadonlySet<string> = new Set();
+    try {
+      const task = await daemon?.getTaskById?.(this.taskId);
+      const nobodyCanConsent =
+        Boolean(task) &&
+        !canAnswerInlineApproval(task, { headless: isHeadlessMode() }) &&
+        (approvalPromptsDisabled() || this.workspace.permissions.accessApprovalPolicy === "never");
+      if (nobodyCanConsent && typeof daemon.evaluateToolPermission === "function") {
+        unreachable = await findUnreachableTools({
+          evaluate: (toolName, approvalType) =>
+            daemon.evaluateToolPermission(this.taskId, {
+              toolName,
+              approvalType,
+              allowPersistence: false,
+            }),
+          hasPossibleAllowRule: (toolName) => daemon.couldRuleAllowTool(this.taskId, toolName),
+        });
+      }
+    } catch {
+      // Unknown: keep offering the tools. Each call is still checked.
+      unreachable = new Set();
+    }
+    this.unreachableTools = unreachable;
+  }
+
   private isToolAllowedForListing(toolName: string, listing: ToolListingContext): boolean {
     if (listing.environmentSelected && !isToolSupportedInEnvironment(toolName)) return false;
     if (toolName.startsWith("android_phone_") && listing.thirdPartyGatewayTask) return false;
@@ -2157,6 +2194,7 @@ export class ToolRegistry {
     };
     const blockedTools: string[] = [];
     let filteredTools = allTools.filter((tool) => {
+      if (isUnreachableTool(tool.name, this.unreachableTools)) return false;
       const allowed = this.isToolAllowedForListing(tool.name, listing);
       if (!allowed && this.gatewayContext) blockedTools.push(tool.name);
       return allowed;
@@ -3784,6 +3822,9 @@ export class ToolRegistry {
             request.runtime?.signal instanceof AbortSignal ? request.runtime.signal : undefined,
           timeoutMs:
             typeof request.runtime?.timeoutMs === "number" ? request.runtime.timeoutMs : undefined,
+          approvalBarrier: this.attemptSource?.().reviewedWriteBarrier(
+            readToolAttempt(request.runtime),
+          ),
         }),
       exclusiveSchedulerSpec,
     );
@@ -4659,7 +4700,6 @@ export class ToolRegistry {
       return {
         success: true,
         message: `Diagram "${title}" is now displayed in the UI.`,
-        ...(validation.warning ? { warning: validation.warning } : {}),
       };
     });
     register("task_history", async ({ request }) => this.taskHistory(request.input));
@@ -6428,6 +6468,7 @@ ${skillDescriptions}`;
       return await this.fileTools.writeFile(input.path, input.content, {
         signal: _runtime?.signal instanceof AbortSignal ? _runtime.signal : undefined,
         timeoutMs: typeof _runtime?.timeoutMs === "number" ? _runtime.timeoutMs : undefined,
+        approvalBarrier: this.attemptSource?.().reviewedWriteBarrier(readToolAttempt(_runtime)),
       });
     if (name === "copy_file")
       return await this.fileTools.copyFile(input.sourcePath, input.destPath);
@@ -6866,7 +6907,6 @@ ${skillDescriptions}`;
       return {
         success: true,
         message: `Diagram "${title}" is now displayed in the UI.`,
-        ...(validation.warning ? { warning: validation.warning } : {}),
       };
     }
 
@@ -15928,7 +15968,6 @@ ${skillDescriptions}`;
   private static async validateMermaidDiagram(diagram: string): Promise<{
     success: boolean;
     error?: string;
-    warning?: string;
   }> {
     try {
       const mermaid = await ToolRegistry.loadMermaidForValidation();
@@ -15937,27 +15976,11 @@ ${skillDescriptions}`;
     } catch (error) {
       const message =
         error instanceof Error && error.message ? error.message : "invalid Mermaid syntax";
-      if (ToolRegistry.isRecoverableMermaidValidationRuntimeError(message)) {
-        return {
-          success: true,
-          warning:
-            "Mermaid pre-validation is unavailable in this runtime; accepted without parser validation.",
-        };
-      }
       return {
         success: false,
         error: `invalid Mermaid syntax: ${message}`,
       };
     }
-  }
-
-  private static isRecoverableMermaidValidationRuntimeError(message: string): boolean {
-    const lower = String(message || "").toLowerCase();
-    return (
-      lower.includes("dompurify.addhook is not a function") ||
-      lower.includes("window is not defined") ||
-      lower.includes("document is not defined")
-    );
   }
 
   private getProtectedCredentialToolDefinition(): LLMTool {
@@ -16050,6 +16073,7 @@ ${skillDescriptions}`;
                     type: "string",
                     description: "Description of what this step should accomplish",
                   },
+                  ...PLAN_STEP_FIELD_SCHEMA,
                 },
                 required: ["description"],
               },

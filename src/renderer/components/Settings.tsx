@@ -71,6 +71,7 @@ import {
   Download,
   HardDrive,
   KeyRound,
+  Trash2,
 } from "lucide-react";
 import {
   LLMSettingsData,
@@ -103,6 +104,7 @@ import {
   GPT_6_3_ASTRA_MODEL,
   isGpt6FixedEffortModel,
 } from "../../shared/llm-provider-catalog";
+import { currentGroqModel, GROQ_DEFAULT_MODEL, selectGroqModel } from "../../shared/groq-models";
 import { KIMI_DEFAULT_MODEL } from "../../shared/kimi-models";
 import {
   getModelAccessDescriptor,
@@ -113,6 +115,7 @@ import {
 import { getLlmModelReasoningEfforts } from "../../shared/llm-model-selection";
 import { secretFieldInputType } from "../../shared/secret-references";
 import { getLLMProviderIcon } from "./llm-provider-icons";
+import { RetiredGroqModelNotice } from "./RetiredGroqModelNotice";
 import { ipcErrorMessage } from "../utils/ipc-error-message";
 import { providerBaseUrlProblem } from "../utils/provider-base-url";
 import {
@@ -249,6 +252,10 @@ const ProfileSettings = lazySettingsPanel(() => import("./ProfileSettings"), "Pr
 const SpaceSandboxSettings = lazySettingsPanel(
   () => import("./SpaceSandboxSettings"),
   "SpaceSandboxSettings",
+);
+const WorkspaceFileDeletionSettings = lazySettingsPanel(
+  () => import("./WorkspaceFileDeletionSettings"),
+  "WorkspaceFileDeletionSettings",
 );
 const PasswordManagersSettings = lazySettingsPanel(
   () => import("./PasswordManagersSettings"),
@@ -2046,7 +2053,7 @@ export function Settings({
   // Groq state
   const [groqApiKey, setGroqApiKey] = useState("");
   const [groqBaseUrl, setGroqBaseUrl] = useState("");
-  const [groqModel, setGroqModel] = useState("llama-3.1-8b-instant");
+  const [groqModel, setGroqModel] = useState<string>(GROQ_DEFAULT_MODEL);
   const [groqModels, setGroqModels] = useState<Array<{ id: string; name: string }>>([]);
   const [loadingGroqModels, setLoadingGroqModels] = useState(false);
 
@@ -3531,6 +3538,17 @@ export function Settings({
     }
   };
 
+  const replaceRetiredGroqModels = () => {
+    setGroqModel((current) => currentGroqModel(current) ?? current);
+    // Routing copies the main model when Groq is first selected, so move those too.
+    const routing = getProviderRoutingConfig("groq");
+    setProviderRoutingConfig("groq", {
+      strongModelKey: currentGroqModel(routing.strongModelKey),
+      cheapModelKey: currentGroqModel(routing.cheapModelKey),
+      automatedTaskModelKey: currentGroqModel(routing.automatedTaskModelKey),
+    });
+  };
+
   const loadGroqModels = async (apiKey?: string) => {
     try {
       setLoadingGroqModels(true);
@@ -3539,9 +3557,8 @@ export function Settings({
         groqBaseUrl || undefined,
       );
       setGroqModels(models || []);
-      if (models && models.length > 0 && !models.some((m) => m.id === groqModel)) {
-        setGroqModel(models[0].id);
-      }
+      // The user may have picked another model while the list was loading.
+      setGroqModel((current) => selectGroqModel(models || [], current));
       onSettingsChanged?.();
     } catch (error) {
       console.error("Failed to load Groq models:", error);
@@ -4191,7 +4208,7 @@ export function Settings({
       case "groq":
         setGroqApiKey("");
         setGroqBaseUrl("");
-        setGroqModel("llama-3.1-8b-instant");
+        setGroqModel(GROQ_DEFAULT_MODEL);
         setGroqModels([]);
         break;
       case "xai":
@@ -7312,7 +7329,10 @@ export function Settings({
               </p>
               {groqModels.length > 0 ? (
                 <SearchableSelect
-                  options={groqModels.map((model) => ({
+                  options={(!groqModel || groqModels.some((model) => model.id === groqModel)
+                    ? groqModels
+                    : [{ id: groqModel, name: groqModel }, ...groqModels]
+                  ).map((model) => ({
                     value: model.id,
                     label: model.name,
                   }))}
@@ -7324,11 +7344,20 @@ export function Settings({
                 <input
                   type="text"
                   className="settings-input"
-                  placeholder="llama-3.1-8b-instant"
+                  placeholder={GROQ_DEFAULT_MODEL}
                   value={groqModel}
                   onChange={(e) => setGroqModel(e.target.value)}
                 />
               )}
+              <RetiredGroqModelNotice
+                models={[
+                  groqModel,
+                  settings.groq?.strongModelKey,
+                  settings.groq?.cheapModelKey,
+                  settings.groq?.automatedTaskModelKey,
+                ]}
+                onReplace={replaceRetiredGroqModels}
+              />
             </div>
           </>
         )}
@@ -9659,6 +9688,13 @@ export function Settings({
                     description="Tune the default approval experience and manage profile or workspace-specific rules."
                   >
                     <PermissionSettingsPanel workspaceId={workspaceId} />
+                  </SystemSettingsSection>
+                  <SystemSettingsSection
+                    icon={<Trash2 {...S} />}
+                    title="File deletion"
+                    description="Choose whether the agent may delete, move, and replace files in this workspace."
+                  >
+                    <WorkspaceFileDeletionSettings workspaceId={workspaceId} />
                   </SystemSettingsSection>
                   <SystemSettingsSection
                     className="system-security-section--password-managers"

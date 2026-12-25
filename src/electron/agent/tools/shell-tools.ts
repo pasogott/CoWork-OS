@@ -16,6 +16,7 @@ import type { Workspace, CommandTerminationReason } from "../../../shared/types"
 import type { AgentDaemon } from "../daemon";
 import { GuardrailManager, containsShellControlOperator } from "../../guardrails/guardrail-manager";
 import { BuiltinToolsSettingsManager, type RunCommandApprovalMode } from "./builtin-settings";
+import { extractArtifactPathCandidates } from "../step-contract";
 import { ShellSessionManager, isLikelyInteractiveCommand } from "./shell-session-manager";
 import { createSandbox, type ISandbox } from "../sandbox/sandbox-factory";
 import {
@@ -23,8 +24,11 @@ import {
   type LoopbackListenerViolation,
 } from "../sandbox/loopback-listener-guard";
 import { getBackgroundProcessManager, type BackgroundProcessLaunch } from "./background-processes";
+import { startOutputRelay } from "./output-relay";
+import { unrunTestsHint } from "./unrun-tests-hint";
 import { terminalTabMarkdownLink } from "../../../shared/terminal-tab-links";
 import { applyNonInteractiveEnvDefaults } from "../sandbox/non-interactive-env";
+import { releaseHeldOutput } from "../sandbox/release-held-output";
 import { OUTPUT_TRUNCATED_MARKER, boundOutput } from "../sandbox/bounded-output";
 import { loadPolicies, type AdminPolicies } from "../../admin/policies";
 import { canEnableSubprocessNetwork } from "../../security/subprocess-network-policy";
@@ -48,7 +52,8 @@ import {
 import {
   isLikelyNetworkShellCommand,
   maskShellDataArguments,
-  SENSITIVE_SHELL_COMMAND_WORD,
+  runsAutoApprovalBarredCommand,
+  runsSensitiveShellCommand,
 } from "../../../shared/shell-network";
 import {
   authorizeToolActionWithFallback,
@@ -109,6 +114,8 @@ type RunCommandResult = {
 
 /** Workbooks restored after one command; more are left as the command saved them. */
 const MAX_RESTORED_WORKBOOKS = 10;
+/** Files named in one command whose changes are counted. */
+const MAX_TRACKED_FILES = 50;
 
 /**
  * Strip ANSI/VT control sequences and normalize line endings produced by the
@@ -1342,6 +1349,7 @@ export class ShellTools {
 
       try {
         signalProcessTree(pid, "SIGKILL", ownsProcessGroup);
+        releaseHeldOutput(this.activeProcess);
         if (byUser) {
           this.daemon.logEvent(this.taskId, "command_output", {
             type: "error",
@@ -1424,6 +1432,8 @@ export class ShellTools {
         }
       }, 4000);
       this.escalationTimeouts.push(sigkillTimeout);
+      // Wait past the last escalation: closing the output earlier would cancel it.
+      releaseHeldOutput(this.activeProcess, 5000);
 
       return true;
     } catch (error) {
@@ -1557,7 +1567,7 @@ export class ShellTools {
         });
       },
     });
-    retainBackgroundAction(launch.child);
+    launch.onLetGo = retainBackgroundAction(launch.child);
     const processId = summary.process_id;
     started.processId = processId;
     this.daemon.logEvent(this.taskId, "log", {
@@ -1595,7 +1605,10 @@ export class ShellTools {
         link: terminalTabMarkdownLink(status.title, processId),
       },
       next_steps: status.running
-        ? "It keeps running. The user can watch it in the task's terminal panel, in a tab named " +
+        ? (manager.keepsAfterExit() && status.sandbox === "none"
+            ? "It keeps running, also after this run ends. "
+            : "It keeps running. ") +
+          "The user can watch it in the task's terminal panel, in a tab named " +
           `"${status.title}"; when you mention it, link that tab as ` +
           `${terminalTabMarkdownLink(status.title, processId)} so they can open it with a click. ` +
           "Read new output with process_output, and stop it with stop_process when you no longer need it."
@@ -1681,18 +1694,27 @@ export class ShellTools {
   ): BackgroundProcessLaunch {
     const { resolvedShell, safeEnv, effectiveCommand } = this.prepareDirectSpawn(command, env);
     const group = process.platform !== "win32";
-    const child = dispatchExternal(() =>
-      spawn(resolvedShell, getShellArgs(resolvedShell, effectiveCommand), {
-        cwd,
-        env: safeEnv,
-        // Lead a process group so stopping it reaches everything it started.
-        detached: group,
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-      }),
-    );
+    const relay =
+      group && getBackgroundProcessManager().keepsAfterExit() ? startOutputRelay() : null;
+    let child: ChildProcess;
+    try {
+      child = dispatchExternal(() =>
+        spawn(resolvedShell, getShellArgs(resolvedShell, effectiveCommand), {
+          cwd,
+          env: safeEnv,
+          // Lead a process group so stopping it reaches everything it started.
+          detached: group,
+          stdio: relay ? ["ignore", relay.input, relay.input] : ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        }),
+      );
+    } finally {
+      // The command holds its own copy; the relay ends when the last holder does.
+      relay?.input.destroy();
+    }
     return {
       child,
+      ...(relay ? { output: relay.output, canOutliveHost: true } : {}),
       sandboxType: "none",
       reachableFromHost: true,
       signalTree: (signal) => signalProcessTree(child.pid, signal, group),
@@ -1796,21 +1818,60 @@ export class ShellTools {
       options,
     );
     const workbooks = await snapshotWorkbooks(command, cwd, [cwd, this.workspace.path]);
-    const result = await this.runAuthorizedCommand(
-      command,
-      cwd,
-      policies,
-      beforeEffect,
-      networkApproved,
-      options,
-    );
-    return withShellAppleScriptHint(
-      command,
-      withLongRunningCommandHint(
+    const stopTracking = await this.trackCommandFiles(command, cwd);
+    try {
+      const result = await this.runAuthorizedCommand(
         command,
-        await this.restoreWorkbookFormulaResults(workbooks, result),
-      ),
-    );
+        cwd,
+        policies,
+        beforeEffect,
+        networkApproved,
+        options,
+      );
+      const hinted = withShellAppleScriptHint(
+        command,
+        withLongRunningCommandHint(
+          command,
+          await this.restoreWorkbookFormulaResults(workbooks, result),
+        ),
+      );
+      if (!hinted.success || hinted.hint) return hinted;
+      const hint = await unrunTestsHint(command, cwd, this.workspace);
+      return hint ? { ...hinted, hint } : hinted;
+    } finally {
+      await stopTracking?.().catch((error) => {
+        log.warn("Could not record files changed by a command:", error);
+      });
+    }
+  }
+
+  /** Lets the task's file count include workspace files this command names and changes. */
+  private async trackCommandFiles(
+    command: string,
+    cwd: string,
+  ): Promise<(() => Promise<void>) | undefined> {
+    try {
+      const files: string[] = [];
+      for (const candidate of extractArtifactPathCandidates(command).slice(0, MAX_TRACKED_FILES)) {
+        const file = path.resolve(cwd, candidate);
+        const relative = path.relative(this.workspace.path, file);
+        if (relativePathEscapes(relative) || relative.split(path.sep)[0] === ".cowork") continue;
+        // A link may lead out of the workspace.
+        const real = await fsp.realpath(file).catch(() => file);
+        const root = await fsp.realpath(this.workspace.path);
+        if (real !== file && real !== path.join(root, relative)) continue;
+        if (evaluateWorkspaceFilesystemAccess(this.workspace, real, "read").decision !== "allow") {
+          continue;
+        }
+        files.push(file);
+      }
+      return files.length > 0
+        ? await this.daemon.trackCommandFiles?.(this.taskId, files)
+        : undefined;
+    } catch (error) {
+      log.warn("Could not track files named by a command:", error);
+      return undefined;
+    }
   }
 
   /**
@@ -1991,6 +2052,22 @@ export class ShellTools {
     const approvalMode: RunCommandApprovalMode =
       BuiltinToolsSettingsManager.getRunCommandApprovalMode();
     const safeForAutoApproval = this.isAutoApprovalSafe(command);
+    // Taking another identity, overwriting a device or stopping the machine always needs
+    // consent, whatever else says the command is safe. This is the outer bar: it must sit
+    // outside the widening below, or the older `safeForAutoApproval` check would clear a name
+    // it happens not to list, such as `doas`.
+    const barredFromAutoApproval = runsAutoApprovalBarredCommand(maskShellDataArguments(command));
+    // `cowork tools auto-approve run_command on` is the person's own decision to let `rm` run
+    // unattended, and says so. The desktop switch "Auto-approve safe commands" promises only
+    // non-destructive commands, so it leaves `rm` asking. This widens only this one lane: the
+    // permission engine still refuses discarding Git work, force-pushing and publishing. Under
+    // Full access the command runs without a sandbox, so nothing here limits which paths `rm`
+    // reaches beyond the guardrails. Trusted *prefix* patterns keep the stricter check, because
+    // a bare prefix match on "git" would otherwise carry `git status; rm -rf ~/Documents`.
+    const safeForSettingAutoApproval =
+      autoApproveEnabled &&
+      !barredFromAutoApproval &&
+      (safeForAutoApproval || BuiltinToolsSettingsManager.getRmAutoApprove());
     const bundleEligible =
       !networkRequiresApproval && approvalMode === "single_bundle" && safeForAutoApproval;
     let approved = false;
@@ -2030,7 +2107,10 @@ export class ShellTools {
         // allowed without ever reaching a reviewer. These two facts are the
         // same guards the legacy branches below apply; they must gate the
         // typed path too, or they are dead code in every shipping build.
-        allowAutoApprove: safeForAutoApproval && !networkRequiresApproval,
+        allowAutoApprove:
+          (safeForAutoApproval || safeForSettingAutoApproval) &&
+          !barredFromAutoApproval &&
+          !networkRequiresApproval,
         ...(networkRequiresApproval
           ? { requireExplicitApproval: true, noStandingApproval: true }
           : {}),
@@ -2043,7 +2123,7 @@ export class ShellTools {
         message: `Auto-approved command via single bundle (${this.bundleApproval?.count || 1} approved in current bundle)`,
         command,
       });
-    } else if (!networkRequiresApproval && autoApproveEnabled && safeForAutoApproval) {
+    } else if (!networkRequiresApproval && autoApproveEnabled && safeForSettingAutoApproval) {
       approved = true;
       this.daemon.logEvent(this.taskId, "log", {
         message: "Auto-approved command (user setting enabled)",
@@ -2678,7 +2758,7 @@ export class ShellTools {
    * Safety check for auto-approving similar commands
    */
   private isAutoApprovalSafe(command: string): boolean {
-    return !SENSITIVE_SHELL_COMMAND_WORD.test(maskShellDataArguments(command));
+    return !runsSensitiveShellCommand(maskShellDataArguments(command));
   }
 
   /**
