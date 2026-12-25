@@ -11,6 +11,7 @@ import { mergeConnectorsOff } from "../../shared/connectors-off";
 import { taskModelOptionsFor } from "../../shared/task-model-options";
 import { verifiedPhoneScreenshotPath } from "../phone/phone-screenshot-evidence";
 import {
+  agentCompletionHandle,
   isFreshAgentHandoff,
   isRuntimeNotice,
   runningTurnUpdateText,
@@ -48,7 +49,26 @@ import {
   requestsCliAnythingApp,
 } from "../applications/application-task-intent";
 import { enforceResponsibilityTaskStart } from "../automation/responsibility-task-policy";
-import { collectCrossStepEvidence, formatCrossStepEvidence } from "./cross-step-evidence";
+import {
+  collectCrossStepEvidence,
+  formatCrossStepEvidence,
+  hasSubAgentEvidence,
+  subAgentEventEvidence,
+} from "./cross-step-evidence";
+import {
+  bringsSubAgentResult,
+  SUB_AGENT_CHECK_TOOLS,
+  isSubAgentNotDone,
+  readSubAgentReports,
+  settlesSubAgentCheck,
+  subAgentLeftNothing,
+} from "./sub-agent-reports";
+import {
+  attachCrossStepPictures,
+  isPictureRefusal,
+  keepCrossStepPictures,
+  withholdPicturesFromOtherProviders,
+} from "./cross-step-pictures";
 import {
   buildModelHandoffNote,
   summarizeContractForHandoff,
@@ -477,6 +497,11 @@ import {
   previewRanGameKeyAction,
   resolveTaskGameActivation,
 } from "./executor-game-guidance";
+import {
+  canvasHintIsAboutCanvas,
+  descriptionHintsCanvasCheck,
+  isCanvasToolName,
+} from "./step-canvas-verification";
 import { formatFlushBullets, parseFlushSectionBullets } from "./executor-memory-flush-utils";
 import { MemoryFeaturesManager } from "../settings/memory-features-manager";
 import { InputSanitizer, OutputFilter } from "./security";
@@ -583,6 +608,7 @@ import { LifecycleMutex } from "./executor-lifecycle-mutex";
 import {
   keepsSubAgentTools,
   requestsSubAgents,
+  stepStartsSubAgents,
   SUB_AGENT_TOOLS,
   withSubAgentTools,
 } from "./executor-sub-agent-tools";
@@ -1555,6 +1581,11 @@ export class TaskExecutor {
   private emittingSessionKickoffSummary = false;
   private readonly toolResultMemoryLimit = 8;
   private crossStepEvidence = new Map<string, string>();
+  /** Sub-agents this task knows of that have not reported a final result yet. */
+  private unfinishedSubAgents = new Set<string>();
+  private crossStepPictures: LLMImageContent[] = [];
+  /** Models that answered they take no pictures, as "provider:model". */
+  private modelsRefusingPictures = new Set<string>();
   private readonly webEvidenceMemoryLimit = 200;
   /**
    * Tracks all files read across the entire task (not limited like toolResultMemory).
@@ -2713,6 +2744,11 @@ export class TaskExecutor {
       compactForLocalModel: this.shouldCompactToolResultsForLocalModel(),
       spill: this.getToolResultSpillSink(),
     });
+    this.crossStepPictures = keepCrossStepPictures(
+      this.crossStepPictures ?? [],
+      normalizedToolResult.toolResult.companion_user_content,
+      this.provider?.type,
+    );
 
     this.emitToolLaneFinished(
       params.toolName,
@@ -6088,6 +6124,8 @@ export class TaskExecutor {
     this.stepOutcomeSummaries = [];
     this.stepDeliverableOutputs = new Map();
     this.crossStepEvidence = new Map();
+    this.unfinishedSubAgents = new Set();
+    this.crossStepPictures = [];
     this.getSessionRuntime().saveSnapshot();
   }
 
@@ -9613,7 +9651,7 @@ ${transcript}
 
     if (requestsSubAgents(this.task, this.currentDelegationRequest())) {
       lines.push(
-        "The user explicitly requested delegation. Use actual spawn_agent or orchestrate_agents calls and collect the child results before reconciling them. Serial research passes are not separate agents. Assign public official-source research to web_researcher, local inspection to researcher, and scoped writing to implementer. If delegation is unavailable, report the concrete blocker instead of silently substituting a solo run.",
+        "The user explicitly requested delegation. Use actual spawn_agent or orchestrate_agents calls and collect the child results before reconciling them. Start each agent in the step where what it works on already exists, and give it real work: never one that only confirms its role or waits. Serial research passes are not separate agents. Assign public official-source research to web_researcher, local inspection to researcher, and scoped writing to implementer. If delegation is unavailable, report the concrete blocker instead of silently substituting a solo run.",
       );
     }
     if (roleId) {
@@ -11009,7 +11047,11 @@ ${transcript}
           ...request,
           maxTokens: Math.min(request.maxTokens, outputTokenCap ?? Infinity),
           outputTokenCap,
-          messages: normalizedMessages,
+          messages: withholdPicturesFromOtherProviders(
+            normalizedMessages,
+            effectiveProvider.type,
+            this.modelsRefusingPictures?.has(`${effectiveProvider.type}:${effectiveModelId}`),
+          ),
           model: effectiveModelId,
           signal: requestAbort.signal,
           ...(onStreamProgress ? { onStreamProgress } : {}),
@@ -11042,6 +11084,9 @@ ${transcript}
       return response;
     } catch (error) {
       if (!this.isCurrentProviderRun(expectedRunId)) throw new Error("Request cancelled");
+      if (isPictureRefusal(error)) {
+        this.modelsRefusingPictures?.add(`${effectiveProvider.type}:${effectiveModelId}`);
+      }
       if (error instanceof LLMRefusalError && this.task?.providerStop === "refusal") throw error;
       const classification = classifyProviderError(error);
       if (classification.reason === "refusal") {
@@ -13688,7 +13733,8 @@ ${transcript}
    * Required tools of the step that no successful call covered. The plan's tool list is a guess
    * at how the step will be done, so a look-up beside the real work is waived once the step has
    * made the change it was for: a finished task must not be reported as failed for taking another
-   * route, such as editing a file where the plan also named a command.
+   * route, such as editing a file where the plan also named a command. A check on a sub-agent is
+   * waived when every result is already in.
    */
   private getMissingRequiredTools(
     stepContract: StepExecutionContract,
@@ -13697,8 +13743,7 @@ ${transcript}
     mutationSatisfiedForFinal: boolean,
     requiredToolsAttempted: Set<string> = new Set<string>(),
   ): string[] {
-    return Array.from(stepContract.requiredTools.values()).filter((toolName) => {
-      if (requiredToolsSucceeded.has(toolName)) return false;
+    return this.getPendingRequiredTools(stepContract, requiredToolsSucceeded).filter((toolName) => {
       if (
         mutationSatisfiedForFinal &&
         this.isWaivableLookupTool(toolName, requiredToolsAttempted)
@@ -13720,6 +13765,23 @@ ${transcript}
         toolName === "canvas_push"
       );
     });
+  }
+
+  /** Required tools the step still has to use, for the nudges on the way and the final check. */
+  private getPendingRequiredTools(
+    stepContract: StepExecutionContract,
+    requiredToolsSucceeded: Set<string>,
+  ): string[] {
+    return Array.from(stepContract.requiredTools.values()).filter(
+      (toolName) =>
+        !requiredToolsSucceeded.has(toolName) &&
+        !(SUB_AGENT_CHECK_TOOLS.has(toolName) && this.hasEverySubAgentResult()),
+    );
+  }
+
+  /** The step was given a sub-agent's result, and no sub-agent is left to wait for. */
+  private hasEverySubAgentResult(): boolean {
+    return hasSubAgentEvidence(this.crossStepEvidence) && !this.unfinishedSubAgents?.size;
   }
 
   /**
@@ -14934,12 +14996,13 @@ ${transcript}
       });
     }
 
+    // The planner left out the sub-agents the person asked for. Their step goes first: after the
+    // planned steps there would be nothing left to hand out. Work that has to wait for a planned
+    // step is started in that step, which keeps the sub-agent tools.
     if (
       this.task &&
       requestsSubAgents(this.task, this.currentDelegationRequest()) &&
-      !nextPlan.steps.some((step) =>
-        /\b(spawn_agent|orchestrate_agents)\b/.test(step.description),
-      ) &&
+      !nextPlan.steps.some(stepStartsSubAgents) &&
       !(
         this.successfulToolUsageCounts?.get("spawn_agent") ||
         this.successfulToolUsageCounts?.get("orchestrate_agents")
@@ -15015,13 +15078,34 @@ ${transcript}
     );
   }
 
-  private stepIndicatesCanvasSessionVerification(description: string): boolean {
-    const desc = String(description || "").toLowerCase();
-    if (!desc.trim()) return false;
+  /** Whether the task has a canvas by the time this step runs, from what ran and what the plan states. */
+  private taskHasCanvasForStep(step: PlanStep): boolean {
+    if (this.canvasEvidenceObserved || this.toolRegistry?.getLatestCanvasSessionId?.()) return true;
+    if (this.hasUsedCanvasTool(isCanvasToolName)) return true;
+    const steps = this.plan?.steps ?? [];
+    const index = steps.findIndex((candidate) => candidate.id === step.id);
+    return steps
+      .slice(0, Math.max(index, 0))
+      .some((earlier) => this.stepDeclaresCanvasTool(earlier));
+  }
+
+  private stepDeclaresCanvasTool(step: PlanStep): boolean {
+    return Array.from(this.getDeclaredRequiredTools(step)).some(isCanvasToolName);
+  }
+
+  private hasUsedCanvasTool(matches: (toolName: string) => boolean): boolean {
+    if (!(this.successfulToolUsageCounts instanceof Map)) return false;
+    return Array.from(this.successfulToolUsageCounts).some(
+      ([toolName, count]) => count > 0 && matches(toolName),
+    );
+  }
+
+  /** The plan says this step and every other one leave no file, and the step names none. */
+  private planStatesNoFileToVerify(step: PlanStep): boolean {
     return (
-      /\b(canvas|canvas_create|canvas_push|in-app canvas|app canvas)\b/.test(desc) ||
-      /\b(timer behavior|scoring|results rendering|restart\/reset|gameplay)\b/.test(desc) ||
-      desc.includes("rendering")
+      step.outputs?.length === 0 &&
+      !(this.plan?.steps ?? []).some((candidate) => candidate.outputs?.length) &&
+      extractArtifactPathCandidates(String(step.description || "")).length === 0
     );
   }
 
@@ -15114,17 +15198,28 @@ ${transcript}
       return "image_file";
     }
 
-    if (
-      this.stepIndicatesCanvasSessionVerification(description) &&
-      !this.stepIndicatesBrowserSessionVerification(description)
-    ) {
-      // A native game is played in its engine, not in the in-app canvas.
-      if (gameStepSkipsCanvasSession(this.getGameActivation(), description)) return "none";
-      return "canvas_session";
-    }
-
     if (this.stepIndicatesBrowserSessionVerification(description)) {
       return "browser_session";
+    }
+
+    if (this.stepDeclaresCanvasTool(step)) return "canvas_session";
+
+    if (descriptionHintsCanvasCheck(description)) {
+      const game = this.getGameActivation();
+      // A native game is played in its engine, not in the in-app canvas.
+      if (gameStepSkipsCanvasSession(game, description)) return "none";
+      if (
+        canvasHintIsAboutCanvas({
+          step,
+          taskHasCanvas: this.taskHasCanvasForStep(step),
+          playsWebGame: game.tier === "full" && game.surface !== "native",
+        })
+      ) {
+        return "canvas_session";
+      }
+      // Judging pictures and answering in text: "rendering artifact" or "report on the
+      // generated frames" does not ask for a saved file.
+      if (this.planStatesNoFileToVerify(step)) return "none";
     }
 
     if (this.stepIndicatesInlineDiagramIntent(description)) {
@@ -22788,10 +22883,13 @@ ${transcript}
 
   /** The person asked for sub-agents, so step and wording filters must not hide those tools. */
   private keepsSubAgentTools(): boolean {
-    const step = this.currentStepId
-      ? this.plan?.steps?.find((candidate) => candidate.id === this.currentStepId)
-      : undefined;
-    return keepsSubAgentTools(this.task, this.currentDelegationRequest(), step?.description);
+    const steps = this.plan?.steps ?? [];
+    const running = steps.some((step) => step.id === this.currentStepId);
+    return keepsSubAgentTools(
+      this.task,
+      this.currentDelegationRequest(),
+      running ? steps : undefined,
+    );
   }
 
   private currentDelegationRequest(): string {
@@ -26775,18 +26873,52 @@ You are continuing a previous conversation. The context from the previous conver
     return this.notCheckedLedgerState;
   }
 
+  private addCrossStepEvidence(evidence: Array<[string, string]>): void {
+    if (!evidence.length) return;
+    if (!(this.crossStepEvidence instanceof Map)) this.crossStepEvidence = new Map();
+    for (const [key, value] of evidence) {
+      this.crossStepEvidence.delete(key);
+      this.crossStepEvidence.set(key, value);
+    }
+    while (this.crossStepEvidence.size > 24) {
+      this.crossStepEvidence.delete(this.crossStepEvidence.keys().next().value!);
+    }
+  }
+
+  /**
+   * Keep what a call told about the task's sub-agents. Also for a call that counts as
+   * unsuccessful: a sub-agent that failed or did only part of its work has to stay known to the
+   * steps after this one, and so to the answer.
+   */
+  private recordSubAgentReports(toolName: string, input: Any, result: Any): void {
+    const reports = readSubAgentReports(toolName, input, result);
+    if (!reports.length) return;
+    if (!(this.unfinishedSubAgents instanceof Set)) this.unfinishedSubAgents = new Set();
+    for (const { taskId, finished } of reports) {
+      if (finished) this.unfinishedSubAgents.delete(taskId);
+      else this.unfinishedSubAgents.add(taskId);
+    }
+    this.addCrossStepEvidence(collectCrossStepEvidence(toolName, result, input));
+  }
+
+  /** The same for a result that arrives as an event. Returns whether the message was one. */
+  private recordSubAgentEvent(
+    followUp: Pick<TaskFollowUpInput, "notificationKind" | "messageId"> | undefined,
+    message: string,
+  ): boolean {
+    const handle = agentCompletionHandle(followUp);
+    if (!handle) return false;
+    this.unfinishedSubAgents?.delete(handle);
+    this.addCrossStepEvidence([subAgentEventEvidence(handle, message)]);
+    return true;
+  }
+
   private recordToolResult(toolName: string, result: Any, input?: Any): void {
     this.notCheckedLedger.recordCoverage(toolName, input, deriveToolCoverage(toolName, result));
-    const evidence = collectCrossStepEvidence(toolName, result);
-    if (evidence.length) {
-      if (!(this.crossStepEvidence instanceof Map)) this.crossStepEvidence = new Map();
-      for (const [key, value] of evidence) {
-        this.crossStepEvidence.delete(key);
-        this.crossStepEvidence.set(key, value);
-      }
-      while (this.crossStepEvidence.size > 24) {
-        this.crossStepEvidence.delete(this.crossStepEvidence.keys().next().value!);
-      }
+    if (readSubAgentReports(toolName, input, result).length) {
+      this.recordSubAgentReports(toolName, input, result);
+    } else {
+      this.addCrossStepEvidence(collectCrossStepEvidence(toolName, result, input));
     }
     this.recordWebEvidence(toolName, result, input);
     if (
@@ -29302,6 +29434,22 @@ You are continuing a previous conversation. The context from the previous conver
     return outputs.some((output) => normalize(String(output)) === target);
   }
 
+  /**
+   * Whether the plan says that this step leaves its files on a remote machine. Such a file is named
+   * in the description and is not an output (PLAN_STEP_FIELDS_GUIDANCE). A downloaded one is local.
+   */
+  private stepLeavesFilesRemote(step: PlanStep): boolean {
+    const description = String(step.description || "");
+    return (
+      step.outputs?.length === 0 &&
+      !/\b(?:download(?:ed|s)?|local(?:ly)?|workspace)\b/i.test(description) &&
+      (/\b(?:gpu|remote|uzak) (?:machine|computer|server|host|box|makine|sunucu|bilgisayar)/i.test(
+        description,
+      ) ||
+        (step.requiredTools ?? []).some((toolName) => toolName.startsWith("gpu_")))
+    );
+  }
+
   private classifyVerificationArtifactPathDecision(
     step: PlanStep,
     candidate: string,
@@ -29354,6 +29502,8 @@ You are continuing a previous conversation. The context from the previous conver
     // A path the step itself lists as an output is made by that step ("compile main.rs" produces
     // /app/polyglot/main), so it is not something the step needs to find already there.
     if (!exists && this.stepDeclaresOutputPath(step, value)) return null;
+
+    if (!exists && this.stepLeavesFilesRemote(step)) return null;
 
     if (hasExplicitWriteCue) {
       if (exists) {
@@ -37442,7 +37592,16 @@ Return ONLY a JSON object:
       let messages: LLMMessage[] = [
         {
           role: "user",
-          content: stepUserContent,
+          content: this.crossStepPictures?.length
+            ? attachCrossStepPictures(stepUserContent, this.crossStepPictures, {
+                providerType: this.provider.type,
+                model: this.modelId,
+                availableTokens: this.contextManager.getAvailableTokens(),
+                refusesPictures: this.modelsRefusingPictures?.has(
+                  `${this.provider.type}:${this.modelId}`,
+                ),
+              })
+            : stepUserContent,
         },
       ];
 
@@ -37529,6 +37688,24 @@ Return ONLY a JSON object:
           requiredToolsSucceeded.add(toolName);
         }
       }
+      // `wait_for_agent` reports on the sub-agent, not on itself, so it seldom counts as a
+      // successful call. Once the step was told how a sub-agent is doing, it has asked.
+      let sawSubAgentResult = hasSubAgentEvidence(this.crossStepEvidence);
+      const settleSubAgentChecks = (via: string): void => {
+        for (const toolName of stepContract.requiredTools) {
+          if (!SUB_AGENT_CHECK_TOOLS.has(toolName) || requiredToolsSucceeded.has(toolName)) {
+            continue;
+          }
+          requiredToolsSucceeded.add(toolName);
+          this.emitEvent("log", {
+            metric: "required_tool_satisfied_by_sub_agent_report",
+            stepId: step.id,
+            tool: toolName,
+            via_tool: via,
+          });
+        }
+      };
+      if (workBeforeWait?.subAgentAnswered) settleSubAgentChecks("before_event_wait");
       let pendingVideoJob: { provider: string; jobId: string } | undefined;
       let videoProgressIteration = -1;
       let hadToolError = false;
@@ -37579,7 +37756,10 @@ Return ONLY a JSON object:
           ? this.task.createdAt
           : (step.startedAt ?? Date.now());
       let foundNewImage = false;
-      let foundCanvasEvidence = this.canvasEvidenceObserved;
+      // The usage counts also cover canvas work done before a restart.
+      let foundCanvasEvidence =
+        this.canvasEvidenceObserved ||
+        this.hasUsedCanvasTool((toolName) => CANVAS_MUTATION_TOOL_NAMES.has(toolName));
       let foundBrowserNavigationEvidence = false;
       let foundBrowserInspectionEvidence = false;
       let browserInspectionEvidenceText = "";
@@ -37966,6 +38146,10 @@ Return ONLY a JSON object:
                 messages.pop();
                 throw error;
               }
+              if (this.recordSubAgentEvent(pendingMsg, pendingMsg.message)) {
+                sawSubAgentResult = true;
+                settleSubAgentChecks("result_event");
+              }
               if (
                 !isPendingBotHandoff &&
                 !isRuntimeNotice(pendingMsg.notificationKind) &&
@@ -38309,8 +38493,9 @@ Return ONLY a JSON object:
           // The model produced this assistant turn before it saw any stop guidance.
           const pendingLoopGuidance: LLMMessage[] = [];
           if (this.guardrailPhaseAEnabled) {
-            const pendingRequiredTools = Array.from(stepContract.requiredTools.values()).filter(
-              (toolName) => !requiredToolsSucceeded.has(toolName),
+            const pendingRequiredTools = this.getPendingRequiredTools(
+              stepContract,
+              requiredToolsSucceeded,
             );
             const mutationSatisfied =
               stepSucceededWithFileMutation || stepSucceededWithCanvasMutation;
@@ -40043,6 +40228,15 @@ Return ONLY a JSON object:
                         );
 
                         const toolSucceeded = !(result && result.success === false);
+                        if (settlesSubAgentCheck(canonicalContentName, content.input, result)) {
+                          settleSubAgentChecks(canonicalContentName);
+                        }
+                        if (bringsSubAgentResult(canonicalContentName, content.input, result)) {
+                          sawSubAgentResult = true;
+                        }
+                        if (!toolSucceeded) {
+                          this.recordSubAgentReports(canonicalContentName, content.input, result);
+                        }
                         if (toolSucceeded) {
                           this.toolFailureTracker.recordSuccess(content.name, content.input);
                           this.recordToolUsage(content.name);
@@ -40561,6 +40755,24 @@ Return ONLY a JSON object:
                               stepId: step.id,
                               exitCode: result?.exitCode,
                             });
+                          } else if (
+                            isSubAgentNotDone(canonicalContentName, content.input, result)
+                          ) {
+                            this.emitEvent("log", {
+                              metric: "sub_agent_report_recorded_as_evidence",
+                              stepId: step.id,
+                              tool: canonicalContentName,
+                              status: result?.status,
+                            });
+                            if (subAgentLeftNothing(canonicalContentName, content.input, result)) {
+                              // Fails the step only if collecting this result was all it did.
+                              hadToolError = true;
+                              toolErrors.add(content.name);
+                              recordToolFailureReason(
+                                `Tool ${content.name} failed: ${reason}`,
+                                result,
+                              );
+                            }
                           } else {
                             hadToolError = true;
                             toolErrors.add(content.name);
@@ -41209,8 +41421,9 @@ Return ONLY a JSON object:
             !firstWriteCheckpointEscalated
           ) {
             firstWriteCheckpointEscalated = true;
-            const pendingRequiredTools = Array.from(stepContract.requiredTools.values()).filter(
-              (toolName) => !requiredToolsSucceeded.has(toolName),
+            const pendingRequiredTools = this.getPendingRequiredTools(
+              stepContract,
+              requiredToolsSucceeded,
             );
             const suggestedPathCandidate = this.getPreferredMutationTargetPath(step, stepContract);
             const requiredToolHint =
@@ -41533,7 +41746,11 @@ Return ONLY a JSON object:
       }
 
       if (hadToolError && !hadToolSuccessAfterError) {
-        const nonCriticalErrorTools = new Set(["web_search", "web_fetch"]);
+        const nonCriticalErrorTools = new Set([
+          "web_search",
+          "web_fetch",
+          ...SUB_AGENT_CHECK_TOOLS,
+        ]);
         const onlyNonCriticalErrors =
           toolErrors.size > 0 && Array.from(toolErrors).every((t) => nonCriticalErrorTools.has(t));
         const visionFallbackRecovered =
@@ -41567,6 +41784,23 @@ Return ONLY a JSON object:
             lastFailureReason = lastToolErrorReason || "One or more tools failed without recovery.";
           }
         }
+      }
+
+      // A step that only had to collect a result has nothing to show when none will come. While a
+      // sub-agent still runs, its result reaches a later step as an event.
+      if (
+        !stepFailed &&
+        !sawSubAgentResult &&
+        !this.unfinishedSubAgents?.size &&
+        stepContract.requiredTools.has("wait_for_agent") &&
+        [...stepContract.requiredTools].every((toolName) => requiredToolsSucceeded.has(toolName)) &&
+        [...stepContract.requiredTools, ...toolsBeforeWait, ...successfulToolNames].every(
+          (toolName) => SUB_AGENT_CHECK_TOOLS.has(toolName),
+        )
+      ) {
+        stepFailed = true;
+        lastFailureReason ||=
+          lastToolErrorReason || "The sub-agent left no result for this step to collect.";
       }
 
       if (hadRunCommandFailure && !hadToolSuccessAfterRunCommandFailure) {
@@ -41714,7 +41948,14 @@ Return ONLY a JSON object:
       }
       if (
         stepContract.verificationMode === "artifact_file" &&
-        (verificationPathDecisions.length === 0 || requiresArtifactFileVerification) &&
+        (verificationPathDecisions.length === 0
+          ? !(
+              this.stepLeavesFilesRemote(step) &&
+              [...toolsBeforeWait, ...successfulToolNames].some((toolName) =>
+                toolName.startsWith("gpu_"),
+              )
+            )
+          : requiresArtifactFileVerification) &&
         ((!artifactPresenceSatisfied && !mutationSatisfied) || !requiredArtifactExtensionsSatisfied)
       ) {
         stepFailed = true;
@@ -45033,6 +45274,7 @@ Return ONLY a JSON object:
       );
       this.lastUserMessage = message;
     }
+    this.recordSubAgentEvent(opts?.messageContext, message);
     // Both the chat path and the task path below add this to the message the model sees.
     const answerSurfaceNote = await this.takeAnswerSurfaceChanges();
     const modelHandoffNote =
@@ -45649,6 +45891,7 @@ Return ONLY a JSON object:
               );
               // messages === this.conversationHistory here, so push persists automatically
               messages.push({ role: "user" as const, content });
+              this.recordSubAgentEvent(pendingMsg, pendingMsg.message);
               if (
                 !isPendingBotHandoff &&
                 !isRuntimeNotice(pendingMsg.notificationKind) &&
@@ -46965,7 +47208,14 @@ Return ONLY a JSON object:
                           }
                         }
 
-                        if (result && result.success === false) {
+                        if (!toolSucceeded) {
+                          this.recordSubAgentReports(canonicalContentName, content.input, result);
+                        }
+                        if (
+                          result &&
+                          result.success === false &&
+                          !isSubAgentNotDone(canonicalContentName, content.input, result)
+                        ) {
                           const reason = this.getToolFailureReason(result, "unknown error");
                           const approvalBlockMessage = this.getApprovalBlockMessage(
                             content.name,
