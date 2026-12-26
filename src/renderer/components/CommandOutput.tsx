@@ -42,7 +42,7 @@ export function stripCommandEcho(output: string, command: string): string {
 }
 
 /** Icon button that copies text, with a tooltip naming what it copies. */
-function CopyTextButton({ text, label }: { text: string; label: string }) {
+export function CopyTextButton({ text, label }: { text: string; label: string }) {
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -80,6 +80,8 @@ interface CommandOutputProps {
   output: string;
   isRunning: boolean;
   exitCode?: number | null;
+  /** It was cut off before it finished. */
+  stopped?: boolean;
   cwd?: string;
   /** The task's own folder. A command that ran there doesn't name it. */
   workspacePath?: string;
@@ -91,6 +93,8 @@ interface CommandOutputProps {
   /** False for a command that can only end with the whole task. */
   canStop?: boolean;
   onClose?: () => void;
+  /** The person opened or folded the command. */
+  onOpenChange?: (open: boolean) => void;
   /** What a click opens: "terminal" (default) the classic window, "minimal" a compact shell card. */
   variant?: CommandOutputStyle;
   /** Starts open, for a command shown inside a row the user has already opened. */
@@ -102,6 +106,7 @@ export function CommandOutput({
   output,
   isRunning,
   exitCode,
+  stopped = false,
   cwd,
   workspacePath,
   taskId,
@@ -109,6 +114,7 @@ export function CommandOutput({
   acceptsInput = true,
   canStop = true,
   onClose,
+  onOpenChange,
   variant = "terminal",
   defaultOpen = false,
 }: CommandOutputProps) {
@@ -237,6 +243,9 @@ export function CommandOutput({
     if (isRunning) {
       return <span className="command-status running">Running...</span>;
     }
+    if (stopped) {
+      return <span className="command-status error">Stopped</span>;
+    }
     if (exitCode === 0) {
       return <span className="command-status success">Exit: 0</span>;
     }
@@ -254,14 +263,15 @@ export function CommandOutput({
       onClick={() => {
         // Opening a running command shows its newest output.
         setAutoScroll(true);
-        setCollapsed((prev) => !prev);
+        setCollapsed(!collapsed);
+        onOpenChange?.(collapsed);
       }}
       aria-expanded={!collapsed}
       title={command}
     >
       <SquareTerminal size={15} strokeWidth={1.8} aria-hidden="true" />
       <span className={`command-shell-summary-text${isRunning ? " work-sweep" : ""}`}>
-        {isRunning ? "Running" : "Ran"}{" "}
+        {isRunning ? "Running" : stopped ? "Stopped" : "Ran"}{" "}
         {/* The open command is shown whole below, so the line doesn't repeat it. */}
         {collapsed ? (command.trim().split("\n")[0] ?? "") : "a command"}
       </span>
@@ -274,8 +284,9 @@ export function CommandOutput({
   );
 
   if (isMinimal) {
-    const failed = !isRunning && exitCode !== null && exitCode !== undefined && exitCode !== 0;
-    const succeeded = !isRunning && exitCode === 0;
+    const failed =
+      !isRunning && (stopped || (exitCode !== null && exitCode !== undefined && exitCode !== 0));
+    const succeeded = !isRunning && !stopped && exitCode === 0;
     const statusClass = isRunning ? "running" : failed ? "error" : "success";
     const hasOutput = shellText.length > 0;
 
@@ -361,7 +372,7 @@ export function CommandOutput({
                 ) : failed ? (
                   <>
                     <X size={13} strokeWidth={2} aria-hidden="true" />
-                    Exit {exitCode}
+                    {stopped ? "Stopped" : `Exit ${exitCode}`}
                   </>
                 ) : (
                   <>

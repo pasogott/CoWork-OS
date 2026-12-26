@@ -1,4 +1,5 @@
 import { classifyRunOutcome } from "../../../shared/run-outcome";
+import { stoppedMsBetween, type RunStop } from "../../utils/run-stops";
 import { transformOutsideFencedCode } from "../../../shared/markdown-fences";
 import type { RefObject, MutableRefObject } from "react";
 import type { TaskEvent, Task, CustomSkill, CanvasSession } from "../../../shared/types";
@@ -14,6 +15,7 @@ import {
   isReadableAssistantMessage,
   type GeneratedImageCard,
 } from "./artifact-logic";
+import type { StepRun } from "./step-run-fold";
 import type { TurnOutputFile } from "./turn-outputs";
 import type { BaseTimelineItem, CommandOutputSession } from "../../utils/task-event-derived";
 import type { AgentLifecycleRow } from "../../utils/agent-lifecycle-rows";
@@ -58,7 +60,8 @@ export type TaskFeedRow =
       visiblePerfEventId: null;
     }
   | {
-      kind: "leading-command-outputs";
+      /** Commands with no step of their own to hang on. */
+      kind: "command-outputs";
       key: string;
       estimatedHeight: number;
       sessions: CommandOutputSession[];
@@ -101,6 +104,19 @@ export type TaskFeedRow =
       item: TaskFeedTimelineItem;
       revision: string;
       visiblePerfEventId: string | null;
+      /** The commands that ran after this event have a row of their own below it. */
+      commandsListedBelow?: boolean;
+      /** The person opened the run of steps this row is part of. */
+      inOpenStepRun?: boolean;
+    }
+  | {
+      /** The steps between two messages as one line; when open, their rows follow it. */
+      kind: "step-run";
+      key: string;
+      run: StepRun;
+      estimatedHeight: number;
+      revision: string;
+      visiblePerfEventId: null;
     }
   | {
       /** "Working for …" / "Worked for …" disclosure at the top of one conversation turn. */
@@ -770,7 +786,7 @@ export function getCommandOutputSessionsRevision(
   return sessions
     .map(
       (session) =>
-        `${session.id}:${session.isRunning ? 1 : 0}:${session.exitCode ?? "null"}:${session.output.length}`,
+        `${session.id}:${session.isRunning ? 1 : 0}:${session.stopped ? 1 : 0}:${session.exitCode ?? "null"}:${session.output.length}`,
     )
     .join("|");
 }
@@ -1032,6 +1048,8 @@ export function applyTurnDisclosures(
     omitInitialHeaderRow?: boolean;
     /** Per-turn counts for the header receipt (`collectTurnWorkStats`). */
     statsByTurnId?: ReadonlyMap<string, TurnWorkStats>;
+    /** When CoWork stopped the task: that time is not work. */
+    runStops?: readonly RunStop[];
     /** Messages that stay in view when their turn folds: the person's answers to questions. */
     keptEventIds?: { has(eventId: string): boolean };
   },
@@ -1086,7 +1104,7 @@ export function applyTurnDisclosures(
     const bodyTimestamps = segment.body
       .map(getTaskFeedRowTimestamp)
       .filter((timestamp): timestamp is number => timestamp !== null);
-    const startedAt = userTimestamp ?? options.taskStartedAt;
+    const openedAt = userTimestamp ?? options.taskStartedAt;
     // A turn stopped or failed after its last message ran until that end, not the message.
     const answerTimestamp =
       answerIndex >= 0 ? getTaskFeedRowTimestamp(segment.body[answerIndex]) : null;
@@ -1102,6 +1120,9 @@ export function applyTurnDisclosures(
           ? null
           : Math.max(answerTimestamp, runEndTimestamp ?? answerTimestamp)
         : (bodyTimestamps[bodyTimestamps.length - 1] ?? null);
+    // The header counts up from here, so the time the task stood still moves the start forward.
+    const startedAt =
+      openedAt + stoppedMsBetween(options.runStops ?? [], openedAt, endedAt ?? Infinity);
     const collapsible = !isRunning && answerIndex >= 0 && work.length > 0;
     const turn: TaskTurnSummary = {
       id: segment.id,
@@ -1128,7 +1149,7 @@ export function applyTurnDisclosures(
           estimatedHeight: 41,
           revision: `${turn.status}:${turn.expanded ? 1 : 0}:${turn.collapsible ? 1 : 0}:${
             turn.endedAt ?? "live"
-          }:${formatTurnWorkStats(turn.stats).join(",")}`,
+          }:${turn.startedAt}:${formatTurnWorkStats(turn.stats).join(",")}`,
           visiblePerfEventId: null,
         });
       }
@@ -1363,7 +1384,7 @@ function getFeedRowRole(
   row: TaskFeedRow,
   receiptEventIds: ReadonlyMap<string, unknown>,
 ): FeedRowRole {
-  if (row.kind === "leading-command-outputs") return "step";
+  if (row.kind === "command-outputs" || row.kind === "step-run") return "step";
   if (row.kind === "turn-header") return "turn-header";
   if (row.kind === "image-stack") return "images";
   if (row.kind !== "timeline") return "card";
