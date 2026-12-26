@@ -559,7 +559,10 @@ import { getBotExamplesStore } from "../agents/bot-examples-store";
 import { defaultBotExampleExtractors, importBotExampleFile } from "../agents/bot-example-import";
 import { getTasteManager } from "../settings/taste-manager";
 import { describeAndStoreTaste } from "../settings/taste-describe";
+import { followUpAccessOptions } from "./follow-up-access";
+import { visibleWorkspaces } from "./workspace-visibility";
 import { createTaskReadHandler } from "./task-read-authorization";
+import { setGuestClientLookup } from "../security/guest-ipc-gate";
 import { PrincipalCapabilityMiddleware } from "../security/PrincipalCapabilityMiddleware";
 import {
   buildVideoPreviewProbeArgs,
@@ -2069,6 +2072,8 @@ export async function setupIpcHandlers(
   const inputRequestRepo = new InputRequestRepository(db);
   const workContextService = new WorkContextService(db);
   const sessionMembershipService = new SessionMembershipService(db);
+  // From here on the gate in front of every IPC handler knows which windows are guests.
+  setGuestClientLookup((clientId) => sessionMembershipService.isGuestClient(clientId));
   const principalCapabilities = new PrincipalCapabilityMiddleware(db, sessionMembershipService);
   const handleTaskRead = <Args extends unknown[], Result>(
     channel: string,
@@ -4736,11 +4741,13 @@ export async function setupIpcHandlers(
     );
   });
 
-  ipcMain.handle(IPC_CHANNELS.WORKSPACE_LIST, async () => {
+  ipcMain.handle(IPC_CHANNELS.WORKSPACE_LIST, async (event) => {
     // Filter out temp workspaces from user workspace lists.
     const allWorkspaces = await workspaceRepo.findAll();
-    return allWorkspaces.filter(
-      (workspace) => !workspace.isTemp && !isTempWorkspaceId(workspace.id),
+    return visibleWorkspaces(
+      event,
+      allWorkspaces.filter((workspace) => !workspace.isTemp && !isTempWorkspaceId(workspace.id)),
+      listVisibleTasks,
     );
   });
 
@@ -4749,8 +4756,11 @@ export async function setupIpcHandlers(
     return getOrCreateTempWorkspace(options);
   });
 
-  ipcMain.handle(IPC_CHANNELS.WORKSPACE_SELECT, async (_, id: string) => {
+  ipcMain.handle(IPC_CHANNELS.WORKSPACE_SELECT, async (event, id: string) => {
     const workspace = await workspaceRepo.findById(id);
+    if (workspace && !(await visibleWorkspaces(event, [workspace], listVisibleTasks)).length) {
+      throw new Error("None of the sessions shared with you are in this folder.");
+    }
     if (workspace) {
       try {
         await workspaceRepo.updateLastUsedAt(workspace.id);
@@ -5193,7 +5203,10 @@ export async function setupIpcHandlers(
     return { accepted, draft: await composerDraftRepo.get(draft.draftKey, owner) };
   }
 
-  ipcMain.handle(IPC_CHANNELS.COMPOSER_DRAFT_CLEAR, async (_, request: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.COMPOSER_DRAFT_CLEAR, async (event, request: unknown) => {
+    // Saved drafts are the owner's. A guest has none, and their composer waits for this answer
+    // after a send before it empties the message box.
+    if (!isLocalOwner(event)) return { cleared: false, releasedAttachments: 0 };
     const owner = validateComposerDraftOwner(request);
     await assertComposerDraftOwner(owner);
     const revision =
@@ -5791,7 +5804,9 @@ export async function setupIpcHandlers(
     const authorization = await authorizeTaskForEvent(event, validated, "manage");
     // Resume daemon first. The daemon owns lifecycle transitions and may finish the
     // task before this call returns, so do not force a stale "executing" write here.
-    const resumed = await agentDaemon.resumeTask(validated);
+    const resumed = isMainWindowSender(event, computerUseMainWindow())
+      ? await agentDaemon.resumeTask(validated, { byPerson: true })
+      : await agentDaemon.resumeTask(validated);
     if (!resumed) {
       logger.warn(
         `[IPC] TASK_RESUME ignored for task ${validated}: no active executor available to resume`,
@@ -6553,6 +6568,11 @@ export async function setupIpcHandlers(
     checkRateLimit(IPC_CHANNELS.TASK_EDIT_QUEUED_INPUT);
     const input = validateInput(EditQueuedTaskInputSchema, data, "queued message edit");
     await authorizeTaskForEvent(event, input.taskId, "contribute");
+    // A waiting message keeps its owner's permission to start Claude Code, whatever it says.
+    const task = await taskRepo.findById(input.taskId);
+    if (!isLocalOwner(event) && isClaudeCodeRuntime(task?.agentConfig)) {
+      throw new Error("Only the owner can edit a message that is waiting for Claude Code.");
+    }
     return agentDaemon.editQueuedTaskInput(input);
   });
 
@@ -6592,9 +6612,7 @@ export async function setupIpcHandlers(
               }
             : {}),
           ...(validated.messageId ? { messageId: validated.messageId } : {}),
-          ...(validated.permissionMode ? { permissionMode: validated.permissionMode } : {}),
-          ...(validated.shellAccess !== undefined ? { shellAccess: validated.shellAccess } : {}),
-          ...(validated.accessProfileId ? { accessProfileId: validated.accessProfileId } : {}),
+          ...followUpAccessOptions(validated, isLocalOwner(event)),
           ...(validated.integrationMentions !== undefined
             ? { integrationMentions: validated.integrationMentions }
             : {}),
@@ -11860,7 +11878,11 @@ export async function setupIpcHandlers(
   setWorkspaceRootsSource(async () =>
     (await workspaceRepo.findAll()).map((workspace) => workspace.path),
   );
-  setupClaudeCodeHandlers({ getMainWindow: computerUseMainWindow });
+  setupClaudeCodeHandlers({
+    getMainWindow: computerUseMainWindow,
+    authorizeTask: (event, taskId) => authorizeTaskForEvent(event, taskId, "manage"),
+    setTaskOptions: (taskId, options) => agentDaemon.setClaudeCodeOptions(taskId, options),
+  });
 
   // 3D model cards in chat and the Meshy connector's cards and gallery.
   setupMeshyHandlers({

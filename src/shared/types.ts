@@ -1794,12 +1794,6 @@ export type ToolType =
   | "dropbox_action"
   // SharePoint
   | "sharepoint_action"
-  // Scraping tools (Scrapling integration)
-  | "scrape_page"
-  | "scrape_multiple"
-  | "scrape_extract"
-  | "scrape_session"
-  | "scraping_status"
   // Memory tools
   | "memory_recall"
   | "memory_remember"
@@ -2088,12 +2082,6 @@ export const TOOL_GROUPS = {
     // Vision (image understanding via external provider)
     "analyze_image",
     "read_pdf_visual",
-    // Scraping (Scrapling integration)
-    "scrape_page",
-    "scrape_multiple",
-    "scrape_extract",
-    "scrape_session",
-    "scraping_status",
     // QA (Playwright visual QA)
     "qa_run",
     "qa_navigate",
@@ -2323,12 +2311,6 @@ export const TOOL_RISK_LEVELS: Record<ToolType, ToolRiskLevel> = {
   apple_calendar_action: "network",
   dropbox_action: "network",
   sharepoint_action: "network",
-  // Scraping (Scrapling)
-  scrape_page: "network",
-  scrape_multiple: "network",
-  scrape_extract: "network",
-  scrape_session: "network",
-  scraping_status: "read",
   // QA (Playwright visual QA)
   qa_run: "network",
   qa_navigate: "network",
@@ -2503,6 +2485,11 @@ export function normalizeExternalRuntimeAgent(value: unknown): ExternalRuntimeAg
     : undefined;
 }
 
+/** The families a person can choose; CLAUDE_CODE_MODEL_IDS says which version each one is. */
+export const CLAUDE_CODE_MODELS = ["fable", "opus", "sonnet", "haiku"] as const;
+export type ClaudeCodeModel = (typeof CLAUDE_CODE_MODELS)[number];
+export const CLAUDE_CODE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type ClaudeCodeEffort = (typeof CLAUDE_CODE_EFFORTS)[number];
 export interface ExternalRuntimeConfig {
   /** Kept for every agent, so saved tasks stay readable. The agent decides how it is run. */
   kind: "acpx";
@@ -2511,6 +2498,9 @@ export interface ExternalRuntimeConfig {
   outputMode: "json";
   permissionMode: ExternalRuntimePermissionMode;
   ttlSeconds?: number;
+  /** Claude Code only: the person's choice. Unset means its own default. */
+  model?: ClaudeCodeModel;
+  effort?: ClaudeCodeEffort;
 }
 export type TurnBudgetPolicy = "hard_window" | "adaptive_unbounded";
 export type VerificationArtifactPathPolicy =

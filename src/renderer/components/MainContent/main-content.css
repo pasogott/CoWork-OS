@@ -3260,8 +3260,16 @@
   font-feature-settings: "tnum";
 }
 
+.agent-live-activity {
+  margin: 12px 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
 .agent-reasoning-panel {
-  margin-bottom: 12px;
+  margin: 12px 0;
   padding: 12px 14px;
   border-radius: 14px;
   border: 1px solid color-mix(in srgb, var(--color-accent) 22%, var(--color-border));
@@ -5380,16 +5388,12 @@ button.collab-timeline-thought-agent:hover {
   padding: 0;
 }
 
-/* The framed terminal keeps its full border inside the events column — a negative
-   left margin pushed its rounded left edge under the action block and clipped it. */
-.action-block-events > .command-output-container {
-  margin-left: 0;
-  margin-right: 0;
-  margin-bottom: 4px;
+/* Inside the events column the terminal window casts a smaller shadow. */
+.action-block-events .command-output-terminal > .command-output-container {
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.25);
 }
 
-/* The shell card keeps its full border inside the events column. */
+/* A command keeps its full border inside the events column. */
 .action-block-events > .command-output-minimal {
   margin-left: 0;
   margin-right: 0;
@@ -9690,21 +9694,6 @@ button.collab-timeline-thought-agent:hover {
   margin-top: 2px;
 }
 
-.model-quick-use-model {
-  width: 100%;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  font-family: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.model-quick-use-model:hover strong {
-  text-decoration: underline;
-}
-
 .model-quick-model-icon {
   display: inline-flex;
   flex: 0 0 16px;
@@ -13227,7 +13216,6 @@ button.collab-timeline-thought-agent:hover {
 /* run_command keeps CoWork's own terminal frame — drop the outer card so the
    two chromes don't stack, and let it scroll instead of fading. */
 .step-feed-card .event-details.event-details-run-command,
-.step-feed-card .event-details:has(> .command-output-container),
 .step-feed-card .event-details:has(> .command-output-minimal) {
   padding: 0;
   border: none;
