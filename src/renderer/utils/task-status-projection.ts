@@ -1,7 +1,12 @@
-import { AWAITING_EVENT_REASON, classifyRunOutcome } from "../../shared/run-outcome";
+import {
+  AWAITING_EVENT_REASON,
+  classifyRunOutcome,
+  isSubAgentStillRunning,
+} from "../../shared/run-outcome";
 import {
   canRespondToTaskRequest,
   describeOutcomeFollowUp,
+  SUB_AGENT_STILL_RUNNING_LABEL,
 } from "../../shared/run-outcome-presentation";
 import type {
   ActivityGroupViewModel,
@@ -314,6 +319,7 @@ function activityLabel(event: TaskEvent, running: boolean): string {
   if (type === "tool_call" || type === "tool_result" || type === "tool_error") {
     const tool = typeof payload.tool === "string" ? payload.tool : undefined;
     if (type === "tool_call") return friendlyToolRunningLabel(tool);
+    if (isSubAgentStillRunning(tool, payload.result)) return SUB_AGENT_STILL_RUNNING_LABEL;
     return friendlyToolLaneCompletedLabel(tool, type === "tool_error" || eventIsFailure(event));
   }
   if (type === "approval_requested") return "Waiting for approval";
@@ -330,6 +336,31 @@ function activityLabel(event: TaskEvent, running: boolean): string {
     inferTimelineSubStageLabel(type as TaskEvent["type"]) ||
     (running ? "Working" : "Activity complete")
   );
+}
+
+/**
+ * What happens now, while the task works. After a finished tool that is not the tool any more:
+ * another one that still runs, or else the model, which has the turn.
+ */
+function currentActivityLabel(latest: TaskEvent, events: TaskEvent[]): string {
+  if (getEffectiveTaskEventType(latest) !== "tool_result" || eventIsFailure(latest)) {
+    return activityLabel(latest, true);
+  }
+  const callId = (event: TaskEvent) => {
+    const { toolUseId, callId: id } = asObject(event.payload);
+    return typeof toolUseId === "string" ? toolUseId : typeof id === "string" ? id : "";
+  };
+  const finished = new Set<string>();
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    const type = getEffectiveTaskEventType(event);
+    if (type === "user_message") break;
+    const id = callId(event);
+    if (!id) continue;
+    if (type === "tool_result" || type === "tool_error") finished.add(id);
+    else if (type === "tool_call" && !finished.has(id)) return activityLabel(event, true);
+  }
+  return "Thinking";
 }
 
 function eventIsFailure(event: TaskEvent): boolean {
@@ -451,7 +482,9 @@ export function deriveActivityGroups(args: {
       status,
       summary,
       latestActivityLabel: latestEvent
-        ? activityLabel(latestEvent, status === "running")
+        ? status === "running"
+          ? currentActivityLabel(latestEvent, block.events)
+          : activityLabel(latestEvent, false)
         : stepLabel || summary,
       activityIds: block.events.map((event) => event.id).filter(Boolean),
       startedAt: block.events[0]?.timestamp ?? block.timestamp,
@@ -483,7 +516,11 @@ export function deriveActivityGroups(args: {
   const latestGroup = groups[groups.length - 1];
   const latestGroupTimestamp = latestGroup?.finishedAt ?? latestGroup?.startedAt ?? 0;
   if (latestGroup && !(fallbackEvent.timestamp >= latestGroupTimestamp)) return groups;
-  const fallbackLabel = activityLabel(fallbackEvent, taskWorking);
+  const fallbackLabel =
+    // Without a group the finished step shows nowhere else, so it keeps its name.
+    latestGroup && taskWorking && !args.isReplayMode
+      ? currentActivityLabel(fallbackEvent, fallbackEvents)
+      : activityLabel(fallbackEvent, taskWorking);
   if (latestGroup) {
     latestGroup.latestActivityLabel = fallbackLabel;
     latestGroup.activityIds = Array.from(new Set([...latestGroup.activityIds, fallbackEvent.id]));
@@ -703,6 +740,7 @@ export function deriveTaskStatusStrip(args: {
   let updatedAt = args.task?.updatedAt ?? 0;
   let lastUserAt = 0;
   let lastTerminalAt = 0;
+  let lastReplyAt = 0;
   let hasApprovalRequest = false;
   let input: TaskEvent | undefined;
   let verificationLabel: string | undefined;
@@ -711,6 +749,7 @@ export function deriveTaskStatusStrip(args: {
     if (!live && args.task?.status !== "completed") continue;
     const type = getEffectiveTaskEventType(event);
     if (type === "user_message") lastUserAt = Math.max(lastUserAt, event.timestamp);
+    else if (type === "assistant_message") lastReplyAt = Math.max(lastReplyAt, event.timestamp);
     else if (type === "task_completed" || type === "task_cancelled" || type === "error")
       lastTerminalAt = Math.max(lastTerminalAt, event.timestamp);
     if (!live) continue;
@@ -754,8 +793,12 @@ export function deriveTaskStatusStrip(args: {
   const activeStep = ordinalIndex >= 0 ? args.planSteps[ordinalIndex] : undefined;
   const totalPlanSteps = args.planSteps.length;
   const currentGroup = args.activityGroups[args.activityGroups.length - 1];
+  // A follow-up is recorded a moment before its run starts. Until there is a reply to it, the
+  // result stays, or the strip would leave and come back above the message box.
   const recentlyCompleted =
-    state !== "completed" || Math.max(lastTerminalAt, args.task?.completedAt ?? 0) >= lastUserAt;
+    state !== "completed" ||
+    Math.max(lastTerminalAt, args.task?.completedAt ?? 0) >= lastUserAt ||
+    lastReplyAt < lastUserAt;
   const visible =
     state === "working" ||
     state === "paused" ||

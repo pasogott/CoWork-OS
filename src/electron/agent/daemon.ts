@@ -864,6 +864,8 @@ function buildStructuredInputSelectionMessage(
 
 // Activity throttling constants
 const ACTIVITY_THROTTLE_WINDOW_MS = 2000; // 2 seconds - window for deduping similar activities
+/** How often a finished turn looks whether its sub-agents are done with the computer they share. */
+const DELEGATED_COMPUTER_POLL_MS = 1000;
 const THROTTLED_ACTIVITY_TYPES = new Set([
   "tool_call",
   "file_created",
@@ -7262,6 +7264,11 @@ export class AgentDaemon extends EventEmitter {
     );
   }
 
+  /** Waits about a second at most, also while a person's answer holds the node's task up. */
+  async lookAtDelegatedNode(rootTaskId: string, handle: string, signal?: AbortSignal) {
+    return this.orchestrationGraphEngine.waitForHandle(rootTaskId, handle, 1, undefined, signal);
+  }
+
   async cancelDelegatedNode(rootTaskId: string, handle: string): Promise<boolean> {
     return this.orchestrationGraphEngine.cancelHandle(rootTaskId, handle);
   }
@@ -9072,12 +9079,18 @@ export class AgentDaemon extends EventEmitter {
    * Kill the running command in a task (send SIGINT like Ctrl+C)
    * @param taskId - The task ID
    * @param force - If true, send SIGKILL immediately instead of graceful escalation
+   * @param commandId - One of the commands an external runtime runs, which can be several
    */
-  killCommandInTask(taskId: string, force?: boolean): boolean {
+  killCommandInTask(
+    taskId: string,
+    force?: boolean,
+    commandId?: string,
+  ): boolean | Promise<boolean> {
     const cached = this.activeTasks.get(taskId);
     if (!cached) {
       return false;
     }
+    if (commandId) return cached.executor.stopRuntimeCommand(commandId, force);
     return cached.executor.killShellProcess(force);
   }
 
@@ -11672,6 +11685,12 @@ export class AgentDaemon extends EventEmitter {
       enrichedDetails,
       allowAutoApprove,
     );
+    // An answer kept for later would never be used, so the card must not offer one.
+    if (opts?.askInFullAccess === true && opts.noStandingApproval === true) {
+      permission.promptDetails.suggestedActions = (
+        permission.promptDetails.suggestedActions ?? []
+      ).filter(({ action }) => action === "allow_once" || action === "deny_once");
+    }
     // Optional: tests drive requestApproval on a stand-in daemon.
     const openPictureCard = () =>
       (this as Partial<Pick<AgentDaemon, "pictureConsentCards">>).pictureConsentCards?.open(
@@ -13882,7 +13901,8 @@ export class AgentDaemon extends EventEmitter {
     }
 
     const previewKind = isPreviewableVideo ? "video" : "frame";
-    const dedupeKey = `${previewKind}:${normalizedPath}`;
+    // Once per run: a later message can make the same file again, and its answer shows that one.
+    const dedupeKey = `${previewKind}:${storedTask?.runId ?? taskId}:${normalizedPath}`;
     let emittedForTask = this.mediaPreviewMessagesByTask.get(taskId);
     if (!emittedForTask) {
       emittedForTask = new Set<string>();
@@ -19020,12 +19040,44 @@ export class AgentDaemon extends EventEmitter {
     };
   }
 
+  /** Whether the task has, or can still be given, a computer that its sub-agents share. */
+  private selectsTaskComputer(task: Task | undefined): boolean {
+    return Boolean(
+      task?.agentConfig?.executionEnvironmentBinding ||
+      task?.agentConfig?.executionEnvironment ||
+      (task?.assignedAgentRoleId &&
+        this.getAgentRoleById(task.assignedAgentRoleId)?.executionEnvironment),
+    );
+  }
+
+  /**
+   * A turn can end before the sub-agents it started, which still need its computer, or have yet to
+   * start it. False when the task moved on, or the app is closing, before they were done.
+   */
+  private async waitForComputerDelegates(task: Task): Promise<boolean> {
+    const workspace = this.selectsTaskComputer(task)
+      ? this.getEffectiveWorkspaceForTask(task.id)
+      : undefined;
+    if (!workspace) return true;
+    const computer = new ExecutionEnvironmentController(workspace, this, task.id);
+    // A task too large to inspect is refused below, when its computer is released.
+    while (await computer.hasRunningDelegates().catch(() => false)) {
+      await new Promise((resolve) => setTimeout(resolve, DELEGATED_COMPUTER_POLL_MS));
+      if (this.shutdownRequested || !sameRunState(this.taskRepo.findById(task.id), task))
+        return false;
+    }
+    return true;
+  }
+
   /** Exports and releases task computers before either initial or follow-up completion. */
   async prepareTaskComputerCompletion(taskId: string): Promise<boolean> {
     // A computer's unknown work or unexported results cannot be reported as completed.
     const computerTask = this.taskRepo.findById(taskId);
     const expectedComputerRun = computerTask && { ...computerTask };
-    const computerBinding = computerTask?.agentConfig?.executionEnvironmentBinding;
+    if (expectedComputerRun && !(await this.waitForComputerDelegates(expectedComputerRun)))
+      return false;
+    const computerBinding =
+      this.taskRepo.findById(taskId)?.agentConfig?.executionEnvironmentBinding;
     if (computerBinding && computerBinding.state !== "released") {
       let computerBlocker: string | undefined;
       if (computerBinding.pending || ["unknown", "allocating"].includes(computerBinding.state)) {
@@ -19244,7 +19296,7 @@ export class AgentDaemon extends EventEmitter {
     }
 
     if (
-      this.taskRepo.findById(taskId)?.agentConfig?.executionEnvironmentBinding &&
+      this.selectsTaskComputer(this.taskRepo.findById(taskId)) &&
       !(await this.prepareTaskComputerCompletion(taskId))
     )
       return;

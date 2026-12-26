@@ -1,6 +1,6 @@
 import { getFollowUpHold } from "../../utils/task-working-state";
 import { classifyRunOutcome } from "../../../shared/run-outcome";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { supersededAnswerSurfaceEvents } from "../../utils/superseded-answer-surfaces";
 import { useTranscriptSearchJump } from "./useTranscriptSearchJump";
 import { projectTranscriptSearchRow, type TranscriptSearchJump } from "./transcript-search-jump";
@@ -170,6 +170,7 @@ import {
   renderEventTitle,
 } from "./timeline-event-rendering";
 import { CanvasPreview } from "../CanvasPreview";
+import { InlineImagePreview } from "../InlineImagePreview";
 import { StepFeed } from "../timeline/StepFeed";
 import { ParallelGroupFeed } from "../timeline/ParallelGroupFeed";
 import { ActionBlock } from "../timeline/ActionBlock";
@@ -253,54 +254,38 @@ function VirtualizedTaskFeedRow({
   const rowRef = useRef<HTMLDivElement>(null);
   const visibleNotifiedEventIdRef = useRef<string | null>(null);
 
-  useLayoutEffect(() => {
+  const report = useCallback(() => {
     const element = rowRef.current;
     if (!element) return;
-
-    let frame = 0;
-    const report = () => {
-      const nextHeight = Math.ceil(element.getBoundingClientRect().height);
-      // A row that renders nothing is 0px tall and must report it, or it keeps its estimated
-      // height as a blank gap. A row inside a hidden (display: none) view has no layout boxes
-      // at all; skip it so a hidden feed does not collapse every row to 0.
-      if (nextHeight === 0 && element.getClientRects().length === 0) return;
-      onHeightChange(itemKey, nextHeight);
-      if (
-        nextHeight > 0 &&
-        visibilityEnabled &&
-        visiblePerfEventId &&
-        visibleNotifiedEventIdRef.current !== visiblePerfEventId
-      ) {
-        visibleNotifiedEventIdRef.current = visiblePerfEventId;
-        markTaskEventVisible({ id: visiblePerfEventId }, "measured-row", visibilityEnabled);
-      }
-    };
-    const measure = () => {
-      if (frame) cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(report);
-    };
-
-    // Measure a newly mounted row before it is painted. Rows scrolled into view from above
-    // otherwise show at their estimated height for a few frames and then jump into place.
-    report();
-
-    if (typeof ResizeObserver !== "undefined") {
-      const observer = new ResizeObserver(() => measure());
-      observer.observe(element);
-      return () => {
-        if (frame) cancelAnimationFrame(frame);
-        observer.disconnect();
-      };
+    const nextHeight = Math.ceil(element.getBoundingClientRect().height);
+    // A row that renders nothing is 0px tall and must report it, or it keeps its estimated
+    // height as a blank gap. A row inside a hidden (display: none) view has no layout boxes
+    // at all; skip it so a hidden feed does not collapse every row to 0.
+    if (nextHeight === 0 && element.getClientRects().length === 0) return;
+    onHeightChange(itemKey, nextHeight);
+    if (
+      nextHeight > 0 &&
+      visibilityEnabled &&
+      visiblePerfEventId &&
+      visibleNotifiedEventIdRef.current !== visiblePerfEventId
+    ) {
+      visibleNotifiedEventIdRef.current = visiblePerfEventId;
+      markTaskEventVisible({ id: visiblePerfEventId }, "measured-row", visibilityEnabled);
     }
+  }, [itemKey, onHeightChange, visibilityEnabled, visiblePerfEventId]);
 
-    return () => {
-      if (frame) cancelAnimationFrame(frame);
-    };
-    // estimatedHeight is the height the list lays this row out with. When the list drops a
-    // stale measurement (the row's content changed) it falls back to the estimate, and the DOM
-    // may not resize, so ResizeObserver stays quiet; re-measuring on that change keeps the
-    // layout from holding an estimate that leaves a gap or an overlap.
-  }, [estimatedHeight, itemKey, onHeightChange, visibilityEnabled, visiblePerfEventId]);
+  // Measure on every commit, not only the first: a new row, a folded step group and a dropped
+  // stale measurement all change the height, and the feed applies it before that commit paints.
+  useLayoutEffect(report);
+
+  // Height changes with no commit of this row: a loaded picture, late Markdown, a narrower window.
+  useEffect(() => {
+    const element = rowRef.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(report);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [report]);
 
   return (
     <div
@@ -639,10 +624,23 @@ const TaskConversationRenderedRows = memo(
         }
         pendingFeedRowHeightsRef.current.set(itemKey, height);
         if (feedRowHeightFlushFrameRef.current !== null) return;
-        feedRowHeightFlushFrameRef.current = window.requestAnimationFrame(flushFeedRowHeights);
+        // In the frame itself, or the rows would paint once more at their old places.
+        feedRowHeightFlushFrameRef.current = window.requestAnimationFrame(() =>
+          flushSync(flushFeedRowHeights),
+        );
       },
       [flushFeedRowHeights],
     );
+
+    // Rows measure themselves as they commit. Apply that before paint: at its estimated height a
+    // new row pushes the feed up by the difference for a frame, and then it drops back.
+    useLayoutEffect(() => {
+      if (pendingFeedRowHeightsRef.current.size === 0) return;
+      if (feedRowHeightFlushFrameRef.current !== null) {
+        cancelAnimationFrame(feedRowHeightFlushFrameRef.current);
+      }
+      flushFeedRowHeights();
+    });
 
     useEffect(
       () => () => {
@@ -1273,6 +1271,8 @@ interface TaskConversationFlowProps {
   isReplayMode: boolean;
   codeBlockRunTarget?: CodeBlockRunTarget | undefined;
   defaultTranscriptMode: TranscriptMode;
+  /** Show what the agent does right now below the last step. */
+  showLiveProgress: boolean;
   transcriptMode: TranscriptMode;
   lastAssistantMessage: TaskEvent | null;
   initialPromptEventId: string | null;
@@ -1860,7 +1860,8 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                 const isLatestActionBlock = timelineIndex === lastActionBlockTimelineIndex;
                 const isActive =
                   isLatestActionBlock &&
-                  (isTaskWorking || isReplayMode) &&
+                  (isReplayMode ||
+                    (isTaskWorking && lastActionBlockTimelineIndex === timelineItems.length - 1)) &&
                   isActivityBlockInLatestTurn(item.events as TaskEvent[], events);
                 const expandSteps = verboseSteps || isReplayMode;
                 const expanded = resolveDisclosureExpanded({
@@ -2081,9 +2082,8 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
     [events, isTaskWorking, task?.id],
   );
   const showReasoningPanel =
-    transcriptMode === "live" &&
+    props.showLiveProgress &&
     !isConversationOnlySurface &&
-    isTaskWorking &&
     hasAgentReasoningPanelContent(reasoningPanelState);
   const reasoningPanelSignature = showReasoningPanel
     ? [
@@ -2111,6 +2111,9 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
     }
     return -1;
   }, [timelineItems]);
+  // Once a file, a message or an agent follows a group, the work has moved on from it.
+  const currentActionBlockTimelineIndex =
+    lastActionBlockTimelineIndex === timelineItems.length - 1 ? lastActionBlockTimelineIndex : -1;
   // Narration between agent steps ("I'll read the config next…") isn't a reply the
   // user acts on, so it gets no copy/feedback row; the row's reserved height only
   // pushed the next step away.
@@ -2218,6 +2221,7 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                   row.revision,
                   getDisclosureIntent(disclosureIntents, "group", item.blockId),
                   timelineIndex === lastActionBlockTimelineIndex ? 1 : 0,
+                  timelineIndex === currentActionBlockTimelineIndex ? 1 : 0,
                   timelineIndex === lastActionBlockTimelineIndex && showReasoningPanel ? 1 : 0,
                   timelineIndex === lastActionBlockTimelineIndex &&
                   isActivityBlockInLatestTurn(item.events as TaskEvent[], events)
@@ -2502,8 +2506,9 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                 }
                 const isLatestActionBlock = timelineIndex === lastActionBlockTimelineIndex;
                 const isActive =
-                  isLatestActionBlock &&
-                  (isTaskWorking || isReplayMode) &&
+                  (isReplayMode
+                    ? isLatestActionBlock
+                    : timelineIndex === currentActionBlockTimelineIndex && isTaskWorking) &&
                   isActivityBlockInLatestTurn(item.events as TaskEvent[], events);
                 const actionBlockState = getActionBlockRenderState(
                   item.events as TaskEvent[],
@@ -2603,7 +2608,9 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                     isPlanStepLifecycleEvent(lastVisibleBlockEvent),
                   );
                 const lastStepLabel = showsLatestActivity
-                  ? projectedActivityGroup?.latestActivityLabel ||
+                  ? // The compact row joins several groups; what happens now is in the newest.
+                    (isActive ? [...activityGroupsById.values()].at(-1) : projectedActivityGroup)
+                      ?.latestActivityLabel ||
                     (typeof lastStepLabelRaw === "string" ? lastStepLabelRaw : undefined)
                   : undefined;
                 const isFinishedActionBlockTask =
@@ -2618,13 +2625,18 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                   <Fragment key={item.blockId}>
                     <ActionBlock
                       blockId={item.blockId}
-                      summary={projectedActivityGroup?.summary || summary}
+                      summary={
+                        projectedActivityGroup &&
+                        (isActive || projectedActivityGroup.status !== "running")
+                          ? projectedActivityGroup.summary
+                          : summary
+                      }
                       iconKind={iconKind}
                       stepCount={stepCount}
                       toolCallCount={toolCallCount}
                       durationMs={actionBlockDurationMs}
                       outputTokens={outputTokens}
-                      isActive={isActive}
+                      isActive={isActive && !showReasoningPanel}
                       expanded={expanded}
                       onToggle={onToggle}
                       showConnectorAbove={showConnectorAbove}
@@ -2882,6 +2894,10 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                             )
                           );
                           const eventRecapLine = getAgentLifecycleRecapLine(renderEvent);
+                          // A picture the agent looked at shows small, below its row.
+                          const picturePath = renderEvent.payload?.picturePath;
+                          const lookedAtPicture =
+                            typeof picturePath === "string" ? picturePath : undefined;
                           const eventDetails = hasEventDetails(event)
                             ? renderEventDetails(event, voiceEnabled, markdownComponents, {
                                 workspacePath: workspace?.path,
@@ -2927,7 +2943,9 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                                 hideTime
                                 indicator={resolveTimelineIndicator(renderEvent, {
                                   isTaskCompleted: !isTaskWorking,
-                                  isPast: (!isActive || !isLastChild) && !isRunningStepEvent(event),
+                                  isPast:
+                                    (!isActive || showReasoningPanel || !isLastChild) &&
+                                    !isRunningStepEvent(event),
                                   isStepDone: finishedStepIds.has(
                                     getTimelineEventStepId(event) ?? "",
                                   ),
@@ -2993,6 +3011,15 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
                                 }
                                 replay={isReplayMode}
                               />
+                              {lookedAtPicture && workspace?.path && (
+                                <div className="step-picture">
+                                  <InlineImagePreview
+                                    filePath={lookedAtPicture}
+                                    workspacePath={workspace.path}
+                                    onOpenViewer={openFileInPanel}
+                                  />
+                                </div>
+                              )}
                               {renderCommandOutputs(perEventCmdSessions)}
                             </Fragment>
                           );
@@ -4047,6 +4074,7 @@ export const TaskConversationFlow = memo(function TaskConversationFlow(
       transcriptMode,
       feedTranscriptMode,
       defaultTranscriptMode,
+      currentActionBlockTimelineIndex,
       lastActionBlockTimelineIndex,
       showReasoningPanel,
       lastAssistantMessage,
@@ -4104,6 +4132,7 @@ function areTaskConversationFlowPropsEqual(
     prev.isReplayMode === next.isReplayMode &&
     prev.codeBlockRunTarget === next.codeBlockRunTarget &&
     prev.defaultTranscriptMode === next.defaultTranscriptMode &&
+    prev.showLiveProgress === next.showLiveProgress &&
     prev.transcriptMode === next.transcriptMode &&
     prev.lastAssistantMessage?.id === next.lastAssistantMessage?.id &&
     prev.initialPromptEventId === next.initialPromptEventId &&

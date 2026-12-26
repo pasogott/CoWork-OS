@@ -1,6 +1,10 @@
 import { RunRecoveryPanel } from "../RunRecoveryPanel";
 import { canRetryVerification } from "../../../shared/run-recovery";
-import { AWAITING_EVENT_REASON, classifyRunOutcome } from "../../../shared/run-outcome";
+import {
+  AWAITING_EVENT_REASON,
+  classifyRunOutcome,
+  isSubAgentStillRunning,
+} from "../../../shared/run-outcome";
 import { isEventWaitMessage } from "../../../shared/event-wait-message";
 import { failureReasonForDisplay } from "../../../shared/error-diagnosis";
 import { describeOutcomeFollowUp } from "../../../shared/run-outcome-presentation";
@@ -256,6 +260,7 @@ import { promptForText } from "../TextPromptDialog";
 import { isActiveTaskStatus, isIdleFork } from "../../../shared/task-status";
 import { ipcErrorMessage } from "../../utils/ipc-error-message";
 import {
+  deriveCommandOutputSessions,
   deriveSharedTaskEventUiState,
   reconcileBotConversationSharedTaskEventUi,
   type BaseTimelineItem,
@@ -274,7 +279,11 @@ import {
   shouldShowTaskEventInSummaryMode,
 } from "../../utils/task-event-visibility";
 import { hasTaskOutputs, resolveTaskOutputSummaryFromTask } from "../../utils/task-outputs";
-import { getFollowUpHold, isTaskActivelyWorking } from "../../utils/task-working-state";
+import {
+  getFollowUpHold,
+  isTaskActivelyWorking,
+  isTurnAwaitingAnswer,
+} from "../../utils/task-working-state";
 import { normalizeEventsForTimelineUi } from "../../utils/timeline-projection";
 import { useTitleBarContextSlot } from "../../utils/title-bar-slot";
 import { AssistantMessageContent } from "../AssistantMessageContent";
@@ -484,6 +493,7 @@ import {
 import {
   getAutoScrollTargetTop,
   getDefaultTranscriptMode,
+  shouldShowLiveProgress,
   findLastAssistantResponse,
   findLastPublicAssistantMessage,
   buildTimelineEvidenceCoverage,
@@ -543,6 +553,10 @@ const PactAuthorizationCard = preloadableLazy(() =>
 const GenericLegalWorkflowPromptCard = preloadableLazy(() =>
   import("./legal-prompt-cards").then((module) => module.GenericLegalWorkflowPromptCard),
 );
+/** Loads the cards that open above the composer, so the first one is drawn at once. */
+export function preloadPromptCards(): Promise<unknown> {
+  return Promise.all([StructuredInputPromptCard.preload(), PactAuthorizationCard.preload()]);
+}
 const LegalDemandIntakePromptCard = preloadableLazy(() =>
   import("./legal-prompt-cards").then((module) => module.LegalDemandIntakePromptCard),
 );
@@ -630,27 +644,6 @@ function getIntegrationMentionSearchRank(option: IntegrationMentionOption, query
   if (aliases.some((alias) => alias === query)) return 2;
   if (aliases.some((alias) => alias.startsWith(query))) return 3;
   return 4;
-}
-
-const MAX_COMMAND_OUTPUT_SESSION_CHARS = 50 * 1024;
-const MAX_COMMAND_OUTPUT_SESSIONS = 12;
-
-function appendCommandOutputTail(current: string, chunk: string): string {
-  const next = current + chunk;
-  if (next.length <= MAX_COMMAND_OUTPUT_SESSION_CHARS) return next;
-  return "[... earlier output truncated ...]\n\n" + next.slice(-MAX_COMMAND_OUTPUT_SESSION_CHARS);
-}
-
-function limitCommandOutputSessions(sessions: CommandOutputSession[]): CommandOutputSession[] {
-  if (sessions.length <= MAX_COMMAND_OUTPUT_SESSIONS) return sessions;
-  const running = sessions.filter((session) => session.isRunning);
-  const runningToKeep = running.slice(-MAX_COMMAND_OUTPUT_SESSIONS);
-  const completedBudget = Math.max(0, MAX_COMMAND_OUTPUT_SESSIONS - runningToKeep.length);
-  const recentCompleted =
-    completedBudget > 0
-      ? sessions.filter((session) => !session.isRunning).slice(-completedBudget)
-      : [];
-  return [...recentCompleted, ...runningToKeep].sort((a, b) => a.startTimestamp - b.startTimestamp);
 }
 
 interface MainContentProps {
@@ -2759,6 +2752,11 @@ function MainContentComponent({
     () => isTaskActivelyWorking(task, events, hasActiveChildren),
     [task, events, hasActiveChildren],
   );
+  // A turn that waits for an answer goes on after it, so the feed keeps it open.
+  const isTurnOpen = useMemo(
+    () => isTaskWorking || isTurnAwaitingAnswer(task, events),
+    [isTaskWorking, task, events],
+  );
   const followUpHold = getFollowUpHold(task);
   // Commands that navigate or create a separate task do not submit a follow-up.
   const composerHold = useMemo(() => {
@@ -2984,7 +2982,7 @@ function MainContentComponent({
   const defaultTranscriptMode = onReturnToLatestMessages
     ? "inspect"
     : getDefaultTranscriptMode({
-        isTaskWorking,
+        isTaskWorking: isTurnOpen,
         isReplayMode,
         verboseSteps,
         isChatTask,
@@ -3013,10 +3011,10 @@ function MainContentComponent({
       resolveInitialTaskTurnTiming({
         task,
         events: rawEvents,
-        isTaskWorking,
+        isTaskWorking: isTurnOpen,
         hasMoreHistory: hasMoreTimelineHistory,
       }),
-    [task, rawEvents, isTaskWorking, hasMoreTimelineHistory],
+    [task, rawEvents, isTurnOpen, hasMoreTimelineHistory],
   );
   const liveWorkDuration = useTaskDuration(
     initialTurnTiming.startedAt,
@@ -3035,7 +3033,7 @@ function MainContentComponent({
       : "Activity";
 
   const continuationStatusChip = useMemo(() => {
-    if (!task || !isTaskWorking) return null;
+    if (!task || !isTurnOpen) return null;
     const continuationWindow =
       typeof task.continuationWindow === "number" && task.continuationWindow > 0
         ? task.continuationWindow
@@ -3100,7 +3098,7 @@ function MainContentComponent({
       loopRisk:
         typeof loopRiskRaw === "number" ? `Loop risk ${describeLoopRisk(loopRiskRaw)}` : undefined,
     };
-  }, [events, guardrailDefaultMaxAutoContinuations, isTaskWorking, task]);
+  }, [events, guardrailDefaultMaxAutoContinuations, isTurnOpen, task]);
 
   // One glyph per sub-agent, shared by the composer agent lines and transcript rows.
 
@@ -3275,83 +3273,7 @@ function MainContentComponent({
       "MainContent.commandOutputSessions",
       rendererPerfLoggingEnabled,
       () => {
-        const commandOutputEvents = events.filter(
-          (event) => getEffectiveTaskEventType(event) === "command_output",
-        );
-        if (commandOutputEvents.length === 0) return [];
-
-        const sessions: CommandOutputSession[] = [];
-        let currentSession: CommandOutputSession | null = null;
-        let syntheticIdCounter = 0;
-
-        const finalizeCurrentSession = () => {
-          if (!currentSession) return;
-          sessions.push(currentSession);
-          currentSession = null;
-        };
-
-        for (const event of commandOutputEvents) {
-          const payload =
-            event.payload && typeof event.payload === "object" && !Array.isArray(event.payload)
-              ? (event.payload as Record<string, unknown>)
-              : {};
-          const payloadType = typeof payload.type === "string" ? payload.type : "";
-          const payloadCommand = typeof payload.command === "string" ? payload.command : "";
-          const payloadOutput = typeof payload.output === "string" ? payload.output : "";
-          const payloadCwd = typeof payload.cwd === "string" ? payload.cwd : undefined;
-
-          if (payloadType === "start") {
-            finalizeCurrentSession();
-            currentSession = {
-              id: event.id || `command-${event.timestamp}-${syntheticIdCounter++}`,
-              command: payloadCommand,
-              output: payloadOutput,
-              isRunning: true,
-              exitCode: null,
-              startTimestamp: event.timestamp,
-              cwd: payloadCwd,
-            };
-            continue;
-          }
-
-          if (!currentSession) {
-            currentSession = {
-              id: event.id || `command-${event.timestamp}-${syntheticIdCounter++}`,
-              command: payloadCommand,
-              output: "",
-              isRunning: payloadType !== "end",
-              exitCode: null,
-              startTimestamp: event.timestamp,
-              cwd: payloadCwd,
-            };
-          } else {
-            if (payloadCommand) currentSession.command = payloadCommand;
-            if (payloadCwd) currentSession.cwd = payloadCwd;
-          }
-
-          if (
-            payloadType === "stdout" ||
-            payloadType === "stderr" ||
-            payloadType === "stdin" ||
-            payloadType === "error"
-          ) {
-            currentSession.output = appendCommandOutputTail(currentSession.output, payloadOutput);
-            continue;
-          }
-
-          if (payloadType === "end") {
-            currentSession.isRunning = false;
-            currentSession.exitCode =
-              typeof payload.exitCode === "number" ? payload.exitCode : null;
-            finalizeCurrentSession();
-          }
-        }
-
-        if (currentSession) {
-          sessions.push(currentSession);
-        }
-
-        return limitCommandOutputSessions(sessions);
+        return deriveCommandOutputSessions(events);
       },
     );
   }, [events, effectiveSharedTaskEventUi, rendererPerfLoggingEnabled]);
@@ -3370,6 +3292,8 @@ function MainContentComponent({
     for (const session of visibleCommandOutputSessions) {
       let insertIndex = -1;
       for (let i = filteredEvents.length - 1; i >= 0; i--) {
+        // A result that is part of its call's row has no place of its own to hang a card on.
+        if (toolCallPairing.claimedResultIds.has(filteredEvents[i].id)) continue;
         if (filteredEvents[i].timestamp <= session.startTimestamp) {
           insertIndex = i;
           break;
@@ -3383,7 +3307,7 @@ function MainContentComponent({
       }
     }
     return grouped;
-  }, [filteredEvents, visibleCommandOutputSessions]);
+  }, [filteredEvents, toolCallPairing.claimedResultIds, visibleCommandOutputSessions]);
 
   // Toggle verbose mode and persist to appearance settings
   const toggleVerboseSteps = () => {
@@ -3752,6 +3676,9 @@ function MainContentComponent({
           cwd={session.cwd}
           workspacePath={workspace?.path}
           taskId={task?.id}
+          commandId={session.commandId}
+          acceptsInput={session.acceptsInput}
+          canStop={session.canStop}
           variant={commandOutputStyle}
           defaultOpen={options?.defaultOpen}
           onClose={() => handleDismissCommandOutput(session.id)}
@@ -4317,7 +4244,7 @@ function MainContentComponent({
   // status affordance. Summary mode uses a quiet activity row, so keep the turn-level timer
   // visible above the conversation like the reference transcript.
   const liveActivityHeaderVisible = useMemo(() => {
-    if (!isTaskWorking || !verboseSteps) return false;
+    if (!isTurnOpen || !verboseSteps) return false;
     for (let i = timelineItems.length - 1; i >= 0; i -= 1) {
       const item = timelineItems[i];
       if (item.kind !== "action_block") continue;
@@ -4329,7 +4256,7 @@ function MainContentComponent({
     }
     return false;
   }, [
-    isTaskWorking,
+    isTurnOpen,
     parallelGroupsByAnchorEventId,
     shouldRenderTimelineEventInStepFeed,
     suppressedParallelEventIds,
@@ -4399,7 +4326,8 @@ function MainContentComponent({
         const failed =
           result &&
           typeof result === "object" &&
-          ((result as Any).success === false || Boolean((result as Any).error));
+          ((result as Any).success === false || Boolean((result as Any).error)) &&
+          !isSubAgentStillRunning(event.payload?.tool, result);
         return verboseSteps || Boolean(failed);
       }
       return [
@@ -9597,12 +9525,20 @@ function MainContentComponent({
         handleMessageFeedback={handleMessageFeedback}
         handleStepFeedback={handleStepFeedback}
         isChatTask={isChatTask}
-        isTaskWorking={isTaskWorking}
+        isTaskWorking={isTurnOpen}
         newActivityCount={newActivityCount}
         onNewActivityCountChange={setNewActivityCount}
         isReplayMode={isReplayMode}
         defaultTranscriptMode={defaultTranscriptMode}
         transcriptMode={transcriptMode}
+        showLiveProgress={shouldShowLiveProgress({
+          isTaskWorking,
+          isReplayMode,
+          isChatTask,
+          transcriptMode,
+          followsLatest: !activeSearchJump && !onReturnToLatestMessages,
+          verboseSteps,
+        })}
         returnToDefaultTranscript={returnToDefaultTranscript}
         markdownComponents={markdownComponents}
         answerMarkdownComponents={answerMarkdownComponents}
@@ -10650,8 +10586,8 @@ function MainContentComponent({
 
             {/* Timeline controls - show right after original prompt */}
             {!isBotConversation &&
-              (hasNonConversationEvents || isTaskWorking || isTaskFinished) &&
-              (!turnHeadersShown || Boolean(isTaskWorking && continuationStatusChip)) && (
+              (hasNonConversationEvents || isTurnOpen || isTaskFinished) &&
+              (!turnHeadersShown || Boolean(isTurnOpen && continuationStatusChip)) && (
                 <div className={`timeline-controls ${turnHeadersShown ? "with-turn-headers" : ""}`}>
                   <div className="timeline-controls-status">
                     {turnHeadersShown ? null : canToggleCompletedTranscript ? (
@@ -10674,13 +10610,13 @@ function MainContentComponent({
                     ) : liveActivityHeaderVisible ? null : (
                       <span
                         className={`timeline-controls-label ${
-                          isTaskWorking || isTaskFinished ? "with-duration" : ""
+                          isTurnOpen || isTaskFinished ? "with-duration" : ""
                         }`}
                       >
                         {workDurationLabel}
                       </span>
                     )}
-                    {isTaskWorking && continuationStatusChip && (
+                    {isTurnOpen && continuationStatusChip && (
                       <span
                         className="header-continuation-chip"
                         title="Adaptive continuation status"
@@ -10715,6 +10651,8 @@ function MainContentComponent({
             (task.agentConfig?.executionEnvironment ||
               task.agentConfig?.executionEnvironmentBinding) ? (
               <TaskComputerPanel task={task} />
+            ) : task?.assignedAgentRoleId && !isBotConversation && isBrowserHost ? (
+              <TaskComputerPanel task={task} botDesktop />
             ) : null}
             <Suspense
               fallback={

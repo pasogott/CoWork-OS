@@ -26,6 +26,30 @@ function event(
   };
 }
 
+describe("deriveTaskStatusStrip for a finished task", () => {
+  const visible = (events: TaskEvent[]) =>
+    deriveTaskStatusStrip({
+      task: { id: "task-1", status: "completed", terminalStatus: "ok", updatedAt: 1_000 } as Any,
+      events,
+      planSteps: [],
+      activityGroups: [],
+      outcomeMetrics: [],
+      outputSummary: null,
+    }).visible;
+
+  it("stays while a follow-up is recorded but its run has not started", () => {
+    const finished = [
+      event("prompt", 1, "user_message"),
+      event("answer", 2, "assistant_message"),
+      event("completed", 3, "task_completed"),
+    ];
+    const asked = [...finished, event("follow-up", 4, "user_message")];
+    expect(visible(finished)).toBe(true);
+    expect(visible(asked)).toBe(true);
+    expect(visible([...asked, event("reply", 5, "assistant_message")])).toBe(false);
+  });
+});
+
 describe("deriveRevisionAwarePlanSteps", () => {
   it("uses original history positions for unnamed deltas even when other events are skipped", () => {
     const history = [
@@ -595,6 +619,47 @@ describe("status strip detail for stopped tasks", () => {
       outputSummary: null,
     });
     expect(model.phaseLabel).toBe("Run du -sh . with run_command for my_notes.md and quickly");
+  });
+});
+
+describe("a wait for a sub-agent that still works", () => {
+  const group = (
+    id: string,
+    seq: number,
+    type: TaskEvent["type"],
+    payload: object,
+    status: string,
+  ) => ({ ...event(id, seq, type, { groupId: "tools:step:1", ...payload }), status }) as TaskEvent;
+  const step = { id: "tool_lane:step:use-1", description: "wait_for_agent" };
+  const result = { success: false, status: "running", pending: true, task_id: "child-1" };
+
+  it("is no failed activity", () => {
+    const events = [
+      event("result", 1, "tool_result", { tool: "wait_for_agent", result }),
+      group(
+        "lane",
+        2,
+        "timeline_step_finished",
+        { legacyType: "step_completed", message: "Sub-agent still running", step },
+        "completed",
+      ),
+    ];
+    const labels = events.map((_event, index) => {
+      const [activity] = deriveActivityGroups({
+        timelineItems: [
+          {
+            kind: "action_block",
+            blockId: "wait",
+            timestamp: 1_001,
+            events: events.slice(0, index + 1),
+          },
+        ],
+        planSteps: [],
+      });
+      expect(activity.status).not.toBe("failed");
+      return activity.latestActivityLabel;
+    });
+    expect(labels).toEqual(["Sub-agent still running", "Sub-agent still running"]);
   });
 });
 
