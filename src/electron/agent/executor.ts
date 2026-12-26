@@ -519,6 +519,7 @@ import {
   matchesExplicitSkillInvocationPhrase,
   normalizeSkillInvocationText,
 } from "./skill-invocation-utils";
+import { COMPILE_LATEX_TOOL_TIMEOUT_MS } from "../utils/document-generators/latex-compiler";
 import { createLogger } from "../utils/logger";
 import { relativePathEscapes } from "../utils/path-containment";
 import {
@@ -542,6 +543,11 @@ import {
   getAcpxAgentDisplayName,
   type AcpxPromptResult,
 } from "./AcpxRuntimeRunner";
+import { admitClaudeCodeTurn, type ClaudeCodeTurn } from "./claude-code/admission";
+import type { ClaudeCodeRunner } from "./claude-code/runner";
+import { createClaudeCodeTaskRunner, loadClaudeImages } from "./claude-code/task-runner";
+import { createNoProvider } from "./claude-code/no-provider";
+import { isClaudeCodeRuntime } from "../../shared/claude-code-runtime";
 import {
   classifyAcpPromptResult,
   safeAcpStopReason,
@@ -648,6 +654,7 @@ import {
   type StepWorkBeforeWait,
 } from "./step-event-wait";
 import { NO_PICTURE_CONSENT_MESSAGE, startTimerWithoutWaits } from "./picture-consent-cards";
+import { PictureConsentRefusedError } from "./sub-agent-picture-question";
 import { GPU_CHANGE_TOOLS, isGpuToolName } from "../../shared/gpu-machines";
 import { requestsGpuMachine } from "../gpu-machines/request";
 import { mentionsSession, sessionIdsInText } from "./tools/session-read";
@@ -4412,7 +4419,31 @@ export class TaskExecutor {
     return runtime ? getAcpxAgentDisplayName(runtime.agent) : "External agent";
   }
 
-  private getAcpxRuntimeRunner(): AcpxRuntimeRunner {
+  /** How the selected runtime is reached, for labels: "Codex CLI via ACP", "Claude Code". */
+  private getExternalRuntimeLabel(): string {
+    const name = this.getAcpxRuntimeAgentDisplayName();
+    return isClaudeCodeRuntime(this.task.agentConfig) ? name : `${name} via ACP`;
+  }
+
+  /** Claude Code runs only turns a person started here; every other runtime needs no permit. */
+  private admitExternalRuntimeTurn(turn: ClaudeCodeTurn): void {
+    if (!isClaudeCodeRuntime(this.task.agentConfig)) return;
+    admitClaudeCodeTurn(this.task, turn);
+    const runner = this.getAcpxRuntimeRunner();
+    if ("admitTurn" in runner) runner.admitTurn();
+  }
+
+  private async promptExternalRuntime(
+    prompt: string,
+    images: ImageAttachment[] | undefined,
+  ): Promise<AcpxPromptResult> {
+    const runner = this.getAcpxRuntimeRunner(); // Rechecks scope after the asynchronous setup.
+    return "admitTurn" in runner
+      ? runner.prompt(prompt, await loadClaudeImages(images))
+      : runner.prompt(prompt);
+  }
+
+  private getAcpxRuntimeRunner(): AcpxRuntimeRunner | ClaudeCodeRunner {
     // Recheck on every follow-up, including when an adapter session already
     // exists, so a narrowed task cannot reuse broader delegated authority.
     assertAcpxExecutionAuthority(this.workspace.permissions, loadPolicies().runtime);
@@ -4434,12 +4465,21 @@ export class TaskExecutor {
     }
     if (!this.acpxRuntimeRunner) {
       this.acpxRuntimeScope = scope;
-      this.acpxRuntimeRunner = new AcpxRuntimeRunner({
-        taskId: this.task.id,
-        cwd: this.workspace.path,
-        runtimeConfig: { ...runtime },
-        emitEvent: (type, payload) => this.emitEvent(type, payload),
-      });
+      this.acpxRuntimeRunner =
+        runtime.agent === "claude"
+          ? createClaudeCodeTaskRunner({
+              daemon: this.daemon,
+              getTask: () => this.task,
+              getWorkspace: () => this.workspace,
+              emitEvent: (type, payload) => this.emitEvent(type, payload),
+              originalPrompt: () => this.getContractPrompt(),
+            })
+          : new AcpxRuntimeRunner({
+              taskId: this.task.id,
+              cwd: this.workspace.path,
+              runtimeConfig: { ...runtime },
+              emitEvent: (type, payload) => this.emitEvent(type, payload),
+            });
     }
     return this.acpxRuntimeRunner;
   }
@@ -4473,10 +4513,12 @@ export class TaskExecutor {
   private async executeWithAcpxRuntime(initialPrompt: string): Promise<void> {
     const expectedRunId = this.task.runId ?? this.task.id;
     if (!this.isCurrentProviderRun(expectedRunId)) return;
+    this.admitExternalRuntimeTurn({ kind: "initial" });
     const runner = this.getAcpxRuntimeRunner();
-    const runtimeAgentName = this.getAcpxRuntimeAgentDisplayName();
     this.daemon.updateTaskStatus(this.task.id, "executing");
-    this.emitEvent("executing", { message: `Delegating task to ${runtimeAgentName} via ACP` });
+    this.emitEvent("executing", {
+      message: `Delegating task to ${this.getExternalRuntimeLabel()}`,
+    });
 
     try {
       await runner.createSession();
@@ -4491,10 +4533,9 @@ export class TaskExecutor {
     }
 
     if (!this.isCurrentProviderRun(expectedRunId)) return;
-    this.getAcpxRuntimeRunner(); // Recheck the bound runtime and permissions after session setup.
     const prompt = initialPrompt || this.getContractPrompt() || "";
     const startedAt = Date.now();
-    const result = await runner.prompt(prompt);
+    const result = await this.promptExternalRuntime(prompt, this.initialImages);
     if (!this.isCurrentProviderRun(expectedRunId)) return;
     this.applyAcpPromptResult(result, "initial", { prompt, startedAt });
   }
@@ -4523,7 +4564,7 @@ export class TaskExecutor {
 
   private async sendMessageWithAcpxRuntime(
     message: string,
-    _images?: ImageAttachment[],
+    images?: ImageAttachment[],
     quotedAssistantMessage?: QuotedAssistantMessage,
     options?: TaskExecutorFollowUpOptions,
   ): Promise<void> {
@@ -4542,32 +4583,46 @@ export class TaskExecutor {
     const expectedRunId = this.task.runId ?? this.task.id;
     if (!this.isCurrentProviderRun(expectedRunId)) return;
     try {
+      this.admitExternalRuntimeTurn({
+        kind: "follow_up",
+        message: options?.typedText ?? message,
+        messageId: options?.messageId,
+        fromPerson: options?.messageSource !== "agent" && !options?.surfaceOrigin,
+      });
       const runner = this.getAcpxRuntimeRunner();
-      const runtimeAgentName = this.getAcpxRuntimeAgentDisplayName();
       const followUpConversationMessage = this.buildQuotedAssistantContextMessage(
         message,
         quotedAssistantMessage,
       );
       this.emitEvent("executing", {
-        message: `Processing follow-up via ${runtimeAgentName} ACP runtime`,
+        message: `Processing follow-up with ${this.getExternalRuntimeLabel()}`,
       });
       if (!options?.suppressUserMessageEvent) {
         this.emitEvent("user_message", {
           message,
           ...this.buildMessageProvenanceEventPayload(options),
           ...this.buildIntegrationMentionEventPayload(),
-          ...this.buildUserMessageAttachmentEventPayload(_images),
+          ...this.buildUserMessageAttachmentEventPayload(images),
           ...(quotedAssistantMessage ? { quotedAssistantMessage } : {}),
           ...this.buildAttachmentReceiptEventPayload(options?.attachmentReceipt),
         });
       }
+      // Accepted before it is sent: after a crash the message is shown as delivered and is
+      // never sent a second time without the person.
+      await options?.onAccepted?.();
       await options?.onExecutionAccepted?.();
       if (!this.isCurrentProviderRun(expectedRunId)) return;
       await runner.ensureSession();
       if (!this.isCurrentProviderRun(expectedRunId)) return;
-      this.getAcpxRuntimeRunner(); // Recheck scope after the asynchronous setup.
       const startedAt = Date.now();
-      const result = await runner.prompt(followUpConversationMessage);
+      await options?.onProviderDispatchStarted?.();
+      let result: AcpxPromptResult;
+      try {
+        result = await this.promptExternalRuntime(followUpConversationMessage, images);
+      } finally {
+        // Also after a failure: recovery must not send the message again on its own.
+        await options?.onProviderDispatchCompleted?.();
+      }
       if (!this.isCurrentProviderRun(expectedRunId)) return;
       this.applyAcpPromptResult(result, "follow_up", { prompt: message, startedAt });
     } catch (error) {
@@ -4593,7 +4648,7 @@ export class TaskExecutor {
     // replace it. The daemon's cancel path persists the cancelled state.
     if (this.cancelled) return;
 
-    const runtimeAgentName = this.getAcpxRuntimeAgentDisplayName();
+    const runtimeLabel = this.getExternalRuntimeLabel();
     const assistantText = result.assistantText.trim();
     if (assistantText) {
       this.lastAssistantOutput = assistantText;
@@ -4626,7 +4681,7 @@ export class TaskExecutor {
       });
     }
     this.emitEvent("log", {
-      message: `${runtimeAgentName} via ACP ${phase === "initial" ? "turn" : "follow-up"} ended: ${outcome.kind}.`,
+      message: `${runtimeLabel} ${phase === "initial" ? "turn" : "follow-up"} ended: ${outcome.kind}.`,
       acpStopReason: safeAcpStopReason(result.stopReason) ?? null,
       acpOutcome: outcome.kind,
       acpPhase: phase,
@@ -4634,13 +4689,16 @@ export class TaskExecutor {
       ...(outcome.kind !== "completed" ? { reason: outcome.reason } : {}),
     });
 
+    const completionName = isClaudeCodeRuntime(this.task.agentConfig) ? "Claude Code" : "acpx";
     const completionLabel =
-      phase === "initial" ? "acpx runtime completed" : "acpx follow-up completed";
+      phase === "initial"
+        ? `${completionName} runtime completed`
+        : `${completionName} follow-up completed`;
     switch (outcome.kind) {
       case "completed": {
         const summary =
           assistantText ||
-          `${runtimeAgentName} via ACP finished without a final message. Changed files: ${verifiedArtifactPaths.join(", ")}`;
+          `${runtimeLabel} finished without a final message. Changed files: ${verifiedArtifactPaths.join(", ")}`;
         this.finalizeTaskBestEffort(summary, completionLabel);
         return;
       }
@@ -4750,7 +4808,9 @@ export class TaskExecutor {
   private async closeAcpxRuntimeSession(reason: string): Promise<void> {
     if (!this.isAcpxExternalRuntimeTask() || !this.acpxRuntimeRunner) return;
     this.emitEvent("log", {
-      message: `Closing acpx session after ${reason}.`,
+      message: isClaudeCodeRuntime(this.task.agentConfig)
+        ? `Claude Code turn closed after ${reason}.`
+        : `Closing acpx session after ${reason}.`,
     });
     await this.acpxRuntimeRunner.closeSession();
   }
@@ -7712,7 +7772,7 @@ ${transcript}
   private readonly logTag: string;
   private agentPolicyConfig: AgentPolicyConfig | null = null;
   private agentPolicyFilePath: string | null = null;
-  private acpxRuntimeRunner: AcpxRuntimeRunner | null = null;
+  private acpxRuntimeRunner: AcpxRuntimeRunner | ClaudeCodeRunner | null = null;
   private acpxRuntimeScope?: string;
   private lastRoutingState: LLMRoutingRuntimeState | null = null;
   private cachedLlmSettings: ReturnType<typeof LLMProviderFactory.loadSettings> | null = null;
@@ -11177,9 +11237,9 @@ ${transcript}
 
   /**
    * A sub-agent's picture tool whose consent question is open on another task's card: wait for
-   * the answer. Returns what to tell the model when no consent came, or undefined to go on with
-   * the usual checks. It is not counted as a tool failure, because without the card the tool
-   * would not have been offered at all.
+   * the answer. With no card open the call itself asks (ToolRegistry). Returns what to tell the
+   * model when no consent came, or undefined to go on with the usual checks. It is not counted
+   * as a tool failure, because without the question the tool would not have been offered at all.
    */
   private async waitForPictureConsent(
     call: { id: string; name: string; input?: unknown },
@@ -11215,12 +11275,34 @@ ${transcript}
       },
     );
     if (allowed) return;
+    return this.pictureRefusalResult(call.id);
+  }
+
+  private pictureRefusalResult(toolUseId: string): LLMToolResult {
     return {
       type: "tool_result",
-      tool_use_id: call.id,
+      tool_use_id: toolUseId,
       content: JSON.stringify({ error: NO_PICTURE_CONSENT_MESSAGE }),
       is_error: true,
     };
+  }
+
+  /** The same refusal for a call that asked by itself, so it is no tool failure either. */
+  private finalizeRefusedPicture(
+    error: unknown,
+    call: { id: string; name: string },
+    correlation: ToolBatchCorrelationMeta,
+  ): LLMToolResult | undefined {
+    if (!(error instanceof PictureConsentRefusedError)) return;
+    this.emitEvent(
+      "tool_error",
+      this.attachToolCorrelationMetadata(
+        { tool: call.name, error: error.message, blocked: true },
+        correlation,
+      ),
+    );
+    this.emitToolLaneFinished(call.name, correlation, "cancelled", error.message);
+    return this.pictureRefusalResult(call.id);
   }
 
   private async maybeApplyQualityPasses(opts: {
@@ -12814,6 +12896,10 @@ ${transcript}
       );
     }
 
+    if (toolName === "compile_latex") {
+      return normalizedSettingsTimeout ?? clampToStepTimeout(COMPILE_LATEX_TOOL_TIMEOUT_MS);
+    }
+
     return normalizedSettingsTimeout ?? TOOL_TIMEOUT_MS;
   }
 
@@ -13073,7 +13159,11 @@ ${transcript}
           // not predict (the permission engine asks for canvas tools, for example).
           // Time a person spends on that prompt does not count against the tool,
           // for as long as the request stays answerable.
-          isPaused: () => this.hasPendingUserDecisionForTask(),
+          isPaused: () =>
+            this.hasPendingUserDecisionForTask() ||
+            // Or on another sub-agent's picture card, before this one's can be shown, or it waits
+            // for a sub-agent whose picture question is open.
+            this.daemon.pictureConsentCards?.isWaiting(this.task.id) === true,
           maxPauseMs: APPROVAL_WAIT_MAX_PAUSE_MS,
         },
       );
@@ -40049,6 +40139,16 @@ Return ONLY a JSON object:
                           });
                         }
 
+                        const pictureRefusal = this.finalizeRefusedPicture(
+                          rawOutcome.error,
+                          content,
+                          effectiveCorrelation,
+                        );
+                        if (pictureRefusal) {
+                          stepContract.requiredTools.delete(canonicalContentName);
+                          return { toolResult: pictureRefusal };
+                        }
+
                         if (rawOutcome.error) {
                           const failureMessage =
                             (rawOutcome.error as Any)?.message || "Tool execution failed";
@@ -44568,16 +44668,22 @@ Return ONLY a JSON object:
     selection: ReturnType<typeof LLMProviderFactory.resolveTaskModelSelection>,
   ): void {
     const modelOptions = taskModelOptionsFor(this.modelSelectionConfig(), selection);
-    this.provider = LLMProviderFactory.createProvider({
-      type: selection.providerType,
-      model: selection.modelId,
-      ...(modelOptions ? { modelOptions } : {}),
-    });
+    const inClaudeCode = isClaudeCodeRuntime(this.task.agentConfig);
+    this.provider = inClaudeCode
+      ? createNoProvider(selection.providerType)
+      : LLMProviderFactory.createProvider({
+          type: selection.providerType,
+          model: selection.modelId,
+          ...(modelOptions ? { modelOptions } : {}),
+        });
     this.providerConnection = {
       type: selection.providerType,
       model: selection.modelId,
       ...(modelOptions ? { modelOptions } : {}),
-      key: readProviderConnectionKey(selection.providerType, selection.modelId),
+      // Without a key the client is never rebuilt from settings.
+      key: inClaudeCode
+        ? undefined
+        : readProviderConnectionKey(selection.providerType, selection.modelId),
     };
     this.modelId = selection.modelId;
     this.modelKey = selection.modelKey;
@@ -45008,7 +45114,9 @@ Return ONLY a JSON object:
     }
     if (this.isAcpxExternalRuntimeTask()) {
       this.nativeOutputCheck = undefined;
-      if (options?.onAccepted) {
+      const acceptsQueued =
+        isClaudeCodeRuntime(this.task.agentConfig) && options?.messageSource !== "agent";
+      if (options?.onAccepted && !acceptsQueued) {
         throw new Error(
           "Queued agent message delivery is unavailable for external ACP runtimes because they do not expose a durable prompt-acceptance boundary.",
         );
@@ -47070,6 +47178,15 @@ Return ONLY a JSON object:
                           });
                         }
 
+                        const pictureRefusal = this.finalizeRefusedPicture(
+                          rawOutcome.error,
+                          content,
+                          effectiveCorrelation,
+                        );
+                        if (pictureRefusal) {
+                          return { toolResult: pictureRefusal };
+                        }
+
                         if (rawOutcome.error) {
                           const failureMessage =
                             (rawOutcome.error as Any)?.message || "Tool execution failed";
@@ -48528,7 +48645,7 @@ Return ONLY a JSON object:
         await this.acpxRuntimeRunner?.cancel();
       } catch (error) {
         this.emitEvent("log", {
-          message: "Failed to cancel acpx runtime cleanly.",
+          message: `Failed to cancel ${this.getExternalRuntimeLabel()} cleanly.`,
           error: String((error as Any)?.message || error),
         });
       }
@@ -48581,7 +48698,7 @@ Return ONLY a JSON object:
         await this.acpxRuntimeRunner?.cancel();
       } catch (error) {
         this.emitEvent("log", {
-          message: "Failed to request acpx wrap-up cleanly.",
+          message: `Failed to wrap up ${this.getExternalRuntimeLabel()} cleanly.`,
           error: String((error as Any)?.message || error),
         });
       }

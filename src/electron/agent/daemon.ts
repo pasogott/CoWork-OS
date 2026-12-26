@@ -245,6 +245,8 @@ import {
 import type { LlmCallRow } from "../database/llm-call-events";
 import { TaskMutationLedger } from "./task-mutation-ledger";
 import { USER_TYPED_FOLLOW_UP } from "./follow-up-provenance";
+import { claudeCodeTurnPermits } from "./claude-code/provenance";
+import { isClaudeCodeRuntime } from "../../shared/claude-code-runtime";
 import { USER_TYPED_TASK_PROMPT, forkedTaskPromptProvenance } from "./task-prompt-provenance";
 import { LLMRefusalError, LLM_REFUSAL_MESSAGE } from "./llm/provider-error-classifier";
 import { LLMProviderFactory } from "./llm/provider-factory";
@@ -377,8 +379,12 @@ import {
 import { approvalPromptsDisabled, canAnswerInlineApproval } from "./approval-policy";
 import { buildAutoApproveRules } from "./tools/auto-approve-rules";
 import { ruleCouldAllowTool } from "./tools/unreachable-tools";
-import { isExplicitExportConsentRequest } from "./visual-consent-policy";
+import {
+  isExplicitExportConsentRequest,
+  isVisualAnalysisConsentRequest,
+} from "./visual-consent-policy";
 import { PictureConsentCards } from "./picture-consent-cards";
+import { mainTaskCanAnswerPictureQuestion } from "./sub-agent-picture-question";
 import { rulesForTaskConsent } from "./runtime/task-consent-rules";
 import { isStandingVisualConsent } from "./runtime/visual-standing-consent";
 import { isHeadlessMode } from "../utils/runtime-mode";
@@ -2941,6 +2947,8 @@ export class AgentDaemon extends EventEmitter {
       };
     }
     if (
+      // The prompt goes to the person's own Claude Code only, not to a CoWork decision model.
+      isClaudeCodeRuntime(config) ||
       config.collaborativeMode ||
       config.multitaskMode ||
       config.verificationAgent ||
@@ -3090,6 +3098,7 @@ export class AgentDaemon extends EventEmitter {
     const config = task.agentConfig;
     if (!config) return { task, changed: false, status: "skipped", reason: "no_agent_config" };
     if (
+      isClaudeCodeRuntime(config) ||
       config.modelKey ||
       config.llmProfile ||
       config.llmProfileForced ||
@@ -5404,6 +5413,8 @@ export class AgentDaemon extends EventEmitter {
      * the source task's Task.promptProvenance.
      */
     keepPromptProvenance?: boolean;
+    /** True only when the person sent `initialMessage` from this app's own window. */
+    sentFromMainWindow?: boolean;
   }): Promise<Task> {
     const sourceTask = this.taskRepo.findById(params.taskId);
     if (!sourceTask) {
@@ -5500,6 +5511,9 @@ export class AgentDaemon extends EventEmitter {
     });
     this.logTaskIntentRouted(forkedTask.id, derived);
     if (initialMessage) {
+      if (params.sentFromMainWindow === true) {
+        claudeCodeTurnPermits.permitMessage(forkedTask.id, initialMessage);
+      }
       // The user typed this first message in the desktop app (side chat or send in background).
       void this.sendMessage(
         forkedTask.id,
@@ -6192,15 +6206,44 @@ export class AgentDaemon extends EventEmitter {
     });
   }
 
+  /**
+   * Whether a person can answer this request on an inline card: in the task's own chat, or, for a
+   * sub-agent's look at a picture, in the chat of its main task.
+   */
+  canPersonAnswerApproval(
+    task: Task | null | undefined,
+    toolName: string | undefined,
+    approvalType: string,
+  ): boolean {
+    const runtime = { headless: isHeadlessMode() };
+    if (canAnswerInlineApproval(task, runtime)) return true;
+    return mainTaskCanAnswerPictureQuestion(
+      task,
+      { toolName, approvalType },
+      (id) => {
+        const stored = this.taskRepo.findById(id);
+        return typeof (this as Any).getTaskWithTransientAgentConfig === "function"
+          ? this.getTaskWithTransientAgentConfig(stored)
+          : stored;
+      },
+      runtime,
+    );
+  }
+
   /** The main task above a sub-agent, or the task itself. Undefined when a task can't be read. */
   getRootTaskId(taskId: string): string | undefined {
+    return this.getTaskLineage(taskId)?.at(-1);
+  }
+
+  /** The task and those above it, up to its main task. Undefined when one can't be read. */
+  getTaskLineage(taskId: string): string[] | undefined {
     const seen = new Set<string>();
     try {
       for (let id = taskId; !seen.has(id);) {
         seen.add(id);
         const task = this.taskRepo.findById(id);
         if (!task) return undefined;
-        if (!task.parentTaskId) return id;
+        if (!task.parentTaskId) return [...seen];
         id = task.parentTaskId;
       }
     } catch {
@@ -7179,8 +7222,19 @@ export class AgentDaemon extends EventEmitter {
     return this.orchestrationGraphEngine.resolveHandle(rootTaskId, handle);
   }
 
-  async waitForDelegatedNode(rootTaskId: string, handle: string, timeoutSeconds: number) {
-    return this.orchestrationGraphEngine.waitForHandle(rootTaskId, handle, timeoutSeconds);
+  async waitForDelegatedNode(
+    rootTaskId: string,
+    handle: string,
+    timeoutSeconds: number,
+    signal?: AbortSignal,
+  ) {
+    return this.orchestrationGraphEngine.waitForHandle(
+      rootTaskId,
+      handle,
+      timeoutSeconds,
+      (taskId) => this.pictureConsentCards?.heldUpMs(taskId) ?? 0,
+      signal,
+    );
   }
 
   async cancelDelegatedNode(rootTaskId: string, handle: string): Promise<boolean> {
@@ -10757,7 +10811,7 @@ export class AgentDaemon extends EventEmitter {
       typeof (this as Any).getTaskWithTransientAgentConfig === "function"
         ? this.getTaskWithTransientAgentConfig(storedTask)
         : storedTask;
-    if (!canAnswerInlineApproval(task, { headless: isHeadlessMode() })) {
+    if (!AgentDaemon.prototype.canPersonAnswerApproval.call(this, task, details?.tool, type)) {
       runtime?.recordPermissionDenial?.(trackingKey);
       this.logEvent(taskId, "log", {
         type: "tool_authorization",
@@ -10782,6 +10836,16 @@ export class AgentDaemon extends EventEmitter {
     let abortListener: (() => void) | undefined;
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
+    // The tool continues with the denial, so the task is running again.
+    const resumeAfterDenial = () => {
+      const currentTask = this.taskRepo.findById(taskId);
+      if (!currentTask || isTerminalTaskStatus(deriveCanonicalTaskStatus(currentTask))) return;
+      this.updateTask(taskId, {
+        status: "executing",
+        terminalStatus: undefined,
+        failureClass: undefined,
+      });
+    };
     try {
       const inputRequester =
         typeof (this as Any).requestUserInput === "function"
@@ -10875,15 +10939,7 @@ export class AgentDaemon extends EventEmitter {
       if (timedOut && !signal?.aborted) {
         await dismissPendingCard.call(this, taskId, error, "approval_timeout");
         runtime?.recordPermissionDenial?.(trackingKey);
-        const currentTask = this.taskRepo.findById(taskId);
-        if (currentTask && !isTerminalTaskStatus(deriveCanonicalTaskStatus(currentTask))) {
-          // The tool continues with the denial, so the task is running again.
-          this.updateTask(taskId, {
-            status: "executing",
-            terminalStatus: undefined,
-            failureClass: undefined,
-          });
-        }
+        resumeAfterDenial();
         this.logEvent(taskId, "assistant_message", {
           message: INLINE_APPROVAL_TIMEOUT_MESSAGE,
           source: "assistant_approval_timeout",
@@ -10919,6 +10975,9 @@ export class AgentDaemon extends EventEmitter {
         throw error;
       }
       runtime?.recordPermissionDenial?.(trackingKey);
+      // A sub-agent's picture card is closed in the main task's chat: nobody opens the sub-agent
+      // to continue it. A team lane or main task has its own chat state and keeps it.
+      if (!canAnswerInlineApproval(task, { headless: isHeadlessMode() })) resumeAfterDenial();
       this.logEvent(taskId, "approval_denied", {
         assistantInput: true,
         approvalType: type,
@@ -10943,9 +11002,11 @@ export class AgentDaemon extends EventEmitter {
       .map((answer) => (typeof answer?.otherText === "string" ? answer.otherText.trim() : ""))
       .find(Boolean);
     if (!reply || typeof (this as Any).sendMessage !== "function") return;
+    const message = buildApprovalReplyMessage(reply);
+    if (response.origin === "desktop") claudeCodeTurnPermits.permitMessage(taskId, message);
     void this.sendMessage(
       taskId,
-      buildApprovalReplyMessage(reply),
+      message,
       undefined,
       undefined,
       // The person answering this task's approval card typed the reply.
@@ -11524,6 +11585,13 @@ export class AgentDaemon extends EventEmitter {
        * operations, where a remembered "allow" for one message must not cover the next).
        */
       noStandingApproval?: boolean;
+      /**
+       * Show the card even in Full access, which otherwise never asks. For work that runs
+       * outside CoWork's own tools (the Claude Code runtime), where the profile's "no
+       * questions" was chosen for CoWork's tools only. It can add a question, never skip one,
+       * and a task that can't show a card is still refused.
+       */
+      askInFullAccess?: boolean;
     },
   ): Promise<boolean> {
     if (opts?.signal?.aborted) {
@@ -11549,6 +11617,9 @@ export class AgentDaemon extends EventEmitter {
         : { value: details };
     // Only this method marks a request as one the card may offer "Always allow <app>" for.
     delete enrichedDetails.alwaysAllowApp;
+    // Likewise, only a caller's option lets a Full access task show and honor this card.
+    delete enrichedDetails.askInFullAccess;
+    if (opts?.askInFullAccess === true) enrichedDetails.askInFullAccess = true;
     const alwaysAllowApp = computerUseAlwaysAllowCandidate(
       this.taskRepo,
       taskId,
@@ -11607,8 +11678,9 @@ export class AgentDaemon extends EventEmitter {
       };
     }
     const interactiveExportConsent =
-      isExplicitExportConsentRequest(enrichedDetails.tool, type) &&
-      canAnswerInlineApproval(task, { headless: isHeadlessMode() });
+      (opts?.askInFullAccess === true ||
+        isExplicitExportConsentRequest(enrichedDetails.tool, type)) &&
+      AgentDaemon.prototype.canPersonAnswerApproval.call(this, task, enrichedDetails.tool, type);
     if (
       accessProfile.definition.approval === "never" &&
       permission.evaluation.decision === "ask" &&
@@ -11678,6 +11750,8 @@ export class AgentDaemon extends EventEmitter {
       | undefined;
     const durableApprovalGrant =
       !isResponsibilityActionReview &&
+      // Claude Code's cards are for one exact action. A stored yes is known only by its path.
+      !opts?.askInFullAccess &&
       permission.evaluation.decision === "ask" &&
       consumeDurableApprovalGrant
         ? await consumeDurableApprovalGrant.call(
@@ -11905,8 +11979,11 @@ export class AgentDaemon extends EventEmitter {
       // after the tool policy pipeline already allowed the call, so check the
       // same answerability rule here. Nobody answers the card in `cowork run`,
       // headless, sub-agent, bot, automated or no-human-input tasks; waiting
-      // on it would hang the task.
-      if (!canAnswerInlineApproval(task, { headless: isHeadlessMode() })) {
+      // on it would hang the task. A sub-agent's picture card is shown and
+      // answered in its main task's chat.
+      if (
+        !AgentDaemon.prototype.canPersonAnswerApproval.call(this, task, enrichedDetails.tool, type)
+      ) {
         permission.runtime?.recordPermissionDenial(permission.trackingKey);
         this.logEvent(taskId, "log", {
           type: "tool_authorization",
@@ -12030,6 +12107,14 @@ export class AgentDaemon extends EventEmitter {
           validateDecision,
           { approvalId: approval.id, revisionHash: approvalRequestRevisionHash(approval) },
         );
+        // Denied, dismissed or lapsed; a cancelled request throws, and an Allow that no longer
+        // held keeps its own action.
+        if (
+          !approved &&
+          chosenAction === "deny_once" &&
+          isVisualAnalysisConsentRequest(enrichedDetails.tool, type)
+        )
+          this.pictureConsentCards?.noteDeclined(this.getRootTaskId(taskId));
         // "Always allow" saves a workspace rule for the prompt scope through the same path as
         // the dialog's workspace scope. It runs only after the decision passed validation, so a
         // stale or superseded card never leaves a rule behind. A failed save keeps the one-time
@@ -12239,8 +12324,14 @@ export class AgentDaemon extends EventEmitter {
         ? this.getTaskWithTransientAgentConfig(task)
         : task;
     const interactiveExportConsent =
-      isExplicitExportConsentRequest(details.tool, approval.type) &&
-      canAnswerInlineApproval(currentTask, { headless: isHeadlessMode() });
+      (details.askInFullAccess === true ||
+        isExplicitExportConsentRequest(details.tool, approval.type)) &&
+      AgentDaemon.prototype.canPersonAnswerApproval.call(
+        this,
+        currentTask,
+        details.tool,
+        approval.type,
+      );
     if (
       current.workspace?.permissions.accessApprovalPolicy === "never" &&
       current.evaluation.decision !== "allow" &&
@@ -21190,10 +21281,12 @@ export class AgentDaemon extends EventEmitter {
     // Renderer follow-ups need the durable admission boundary, not the end of
     // the provider turn. Native executors expose that boundary after the task
     // status and user_message event have been persisted. ACP keeps its legacy
-    // full-turn response because it does not expose the same guarantee.
+    // full-turn response because it does not expose the same guarantee. The Claude Code runtime
+    // reports acceptance the way a native executor does.
     const returnOnAccepted =
       effectiveOptions?.returnOnAccepted === true &&
-      effectiveTask.agentConfig?.externalRuntime?.kind !== "acpx";
+      (effectiveTask.agentConfig?.externalRuntime?.kind !== "acpx" ||
+        isClaudeCodeRuntime(effectiveTask.agentConfig));
     let executionAcceptedAt: number | undefined;
     let resolveExecutionAccepted: ((acceptedAt: number) => void) | undefined;
     let rejectExecutionAccepted: ((error: unknown) => void) | undefined;
@@ -23651,7 +23744,8 @@ export class AgentDaemon extends EventEmitter {
       executorRunning: active && cached.executor.isRunning === true,
       queued: this.queueManager.isQueued(taskId),
       retryPending: this.pendingRetries.has(taskId),
-      // Also a sub-agent that waits for the answer on another task's picture card.
+      // Also a sub-agent that waits for the answer on another task's picture card, and a task
+      // that waits for a sub-agent whose picture question is open.
       waitingForUser:
         this.hasPendingUserDecisionForTask(taskId) ||
         this.pictureConsentCards?.isWaiting(taskId) === true,

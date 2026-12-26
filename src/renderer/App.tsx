@@ -19,6 +19,7 @@ import {
   hasBrowserHostFolderPicker,
 } from "./host/browser-host-folders";
 import { BrowserFolderPickerHost } from "./components/BrowserFolderPicker/BrowserFolderPicker";
+import { isClaudeCodeRuntime } from "../shared/claude-code-runtime";
 import { matchBrowserShortcut } from "../shared/browser-shortcuts";
 import {
   memo,
@@ -313,6 +314,7 @@ import {
 } from "./utils/task-event-derived";
 import { deferredInputForSelectedTask } from "./utils/deferred-task-input";
 import { reconcilePendingInputRequests } from "./utils/pending-input-requests";
+import { showsInputRequest } from "./utils/input-request-visibility";
 import {
   getFollowUpHold,
   hasArtifactFollowUpSettled,
@@ -7015,7 +7017,10 @@ export function App() {
       options?.integrationMentions && options.integrationMentions.length > 0
         ? options.integrationMentions
         : undefined;
-    const trimmedSessionModelOverride = options?.submissionId ? "" : sessionModelOverride.trim();
+    // The person's own Claude Code picks its model itself and needs no CoWork provider.
+    const runsClaudeCode = isClaudeCodeRuntime(explicitAgentConfig);
+    const trimmedSessionModelOverride =
+      options?.submissionId || runsClaudeCode ? "" : sessionModelOverride.trim();
     const hasSelectedModelInCurrentProvider = availableModels.some(
       (m) => m.key === trimmedSessionModelOverride,
     );
@@ -7075,7 +7080,11 @@ export function App() {
         : undefined;
 
     try {
-      if (window.electronAPI?.getLLMSettings && !explicitAgentConfig?.botConversation) {
+      if (
+        window.electronAPI?.getLLMSettings &&
+        !explicitAgentConfig?.botConversation &&
+        !runsClaudeCode
+      ) {
         const llmSettings = await window.electronAPI.getLLMSettings();
         if (!valid()) return false;
         const readiness = getFirstRunReadiness(llmSettings, { workspace: effectiveWorkspace });
@@ -7559,18 +7568,11 @@ export function App() {
     if (!selectedTaskId) return null;
     const candidates = pendingInputRequests.filter(
       (request) =>
-        request.status === "pending" &&
-        (request.taskId === selectedTaskId ||
-          childTasks.some(
-            (child) =>
-              child.id === request.taskId &&
-              child.parentTaskId === selectedTaskId &&
-              child.agentConfig?.teamWorkItemLane === true,
-          )),
+        request.status === "pending" && showsInputRequest(request, selectedTaskId, tasks),
     );
     if (candidates.length === 0) return null;
     return [...candidates].sort((a, b) => b.requestedAt - a.requestedAt)[0];
-  }, [pendingInputRequests, selectedTaskId, remoteTaskView, childTasks]);
+  }, [pendingInputRequests, selectedTaskId, remoteTaskView, tasks]);
 
   const clearRemoteTaskView = useCallback(() => {
     remoteTaskOpenRequestSeqRef.current += 1;
