@@ -32,6 +32,20 @@ See [execution and receipts](execution-runtime-model.md#tool-attempts-and-unknow
 [project revision review](project-delivery.md), [CLI results](cli.md), and
 [how to check run outcomes](verified-run-checks.md).
 
+## Device runs and team rooms
+
+The Devices panel uses the Control Plane to coordinate paired desktop and daemon workers.
+Each worker owns its tasks, approvals and workspace files. The desktop coordinator tracks
+assignments and delivery receipts, reserves a destination before migrating work and relays
+opted-in outbox revisions. For protected runs, a conditional write to the configured cloud
+bucket selects one coordinator. A replacement must verify worker identities and acquire the
+lease before dispatching work. See [device runs](remote-access.md#run-tasks-across-devices)
+and [coordinator recovery](remote-access.md#automatic-coordinator-failover).
+
+[Team rooms](remote-access.md#team-rooms) replicate signed events between members. Each host
+reconciles its own assignments through the task runtime. The desktop, CLI and agent tools
+share the room protocol and membership rules.
+
 ## Bounded phone voice
 
 The opt-in Control Plane `/ui` voice preview uses shared registration in desktop and Node hosts. The host owns the Realtime connection and existing provider credentials. A profile-local durable ledger reserves a full response bound before audio forwarding, and retains unknown usage across failures/restarts. Scoped open-task snapshots and inert drafts are the only model capabilities; review fills the existing task form and never dispatches work. Session identifiers isolate stale phone messages after reconnect. See [Live phone voice](live-phone-voice.md) for protocol, pricing assumptions, recovery and release limitations.
@@ -105,6 +119,7 @@ The opt-in Control Plane `/ui` voice preview uses shared registration in desktop
 - **Lifecycle reconciliation**: completion persists terminal task state before emitting terminal events, and resume paths re-derive canonical persisted status before writing `executing`, so late approval or follow-up resumes cannot reopen completed tasks
 - **Completion hardening**: verified-mode evidence bundles, a model review of whether plan steps serve the task, step decomposition heuristics, read-only entropy sweeps, and verifier verdict/report projection make completion checks more explicit without mutating the task's final result
 - **Outcome classification**: ACP (acpx) prompt results pass through one classifier (`src/electron/agent/runtime/acp-prompt-outcome.ts`) shared by initial prompts and follow-ups. A stop reason is not success: `end_turn` completes only with a final response or a reported file that exists in the workspace, limits become budget-exhausted partial success, refusals and missing/unknown reasons fail, and externally reported cancellation is persisted through the daemon's shared cancellation cleanup. A local cancellation always wins, and ACP completion never records learning success
+- **Agents the person added**. `src/electron/agent/connected-agents/` runs installed programs over the Agent Client Protocol, without acpx. The executable and fixed arguments come from `programs.ts`. Direct Codex sessions use the separate `codex-acp` adapter. `ConnectedAgentRunner` has the same shape as the Claude Code runner. Each turn passes `admitConnectedAgentTurn` and the Full access check. See [Running a session in another agent](connected-agents.md)
 - **Scheduled-run accounting**: each cron job keeps versioned per-category outcome counts (`src/shared/cron-outcomes.ts`, `src/electron/cron/outcome-counts.ts`) recorded together with each run's history entry. Run success is `ok / classified attempts`; partial, needs-attention, failed, cancelled, skipped, and unknown-outcome runs are reported separately, follow-ups are classified from the thread's durable result, and legacy aggregates keep their old semantics for existing callers
 - **Learning evidence**: Playbook promotion and success context read the `playbook_success_evidence` ledger (`src/electron/memory/PlaybookEvidenceStore.ts`) instead of searching memory text. Outcomes are `playbook_entries` rows, not archive memories, written only when memory settings allow (privacy redaction applied); only terminal-ok executions with a durably recorded entry create success evidence; one row per task; the ledger holds no text, so readable fields come from the source entry and private entries are never served; reinforcement is a durable link that requires a deterministic relevance gate plus a matching approach key; corrections and deleted/edited source entries invalidate dependent evidence. Playbook outcomes never reach generic prompt recall or archive synthesis, and skill proposals carry evidence provenance (legacy auto-proposals are `unverified` and cannot be approved until revalidated)
 
@@ -139,6 +154,14 @@ normal application entry point or opens the user's database.
 
 Desktop and browser production builds share feature loading boundaries. First-run
 setup, Library, Build, Git changes, web access and bot details load when needed.
+The screens in `IDLE_PREFETCHED_SCREENS` (`src/renderer/App.tsx`) also load one by
+one while the app is idle, and Settings loads its panels the same way once it is
+open. They use `preloadableLazy`, so a screen that has loaded shows at once: a plain
+`lazy` one keeps its placeholder for about 300 ms even when its code is in memory.
+A screen or pane that isn't ready shows the fading app mark. Words such as
+"Loading files…" take the `loading-note` class, which shows them only after 0.4
+seconds, so a short load doesn't flash them.
+
 Task conversation history loads separately from `MainContent`, so its composer
 and task-scoped unsent drafts keep their existing owner during history loading.
 React, React DOM and the scheduler share one cached runtime chunk.
@@ -517,7 +540,7 @@ Chronicle is implemented as a dedicated desktop screen-context subsystem under `
 - `ChronicleMemoryService` can create linked `screen_context` memory rows through the normal memory pipeline
 - `screen_context_resolve` is registered from the agent tool registry, exposed through the dedicated built-in `chronicle` tool category, and hidden when Chronicle is disabled, paused, or unavailable
 - Mission Control and runtime visibility consume promoted observations as `screen_context`, not as a separate memory database
-- renderer surfaces for Chronicle live in **Settings > Tools > Chronicle** (the only place it is configured), the **Chronicle observations** list under **Settings > Memory > Sources**, task-creation toggles, and tray/menu-bar controls
+- renderer surfaces for Chronicle live in **Settings > Tools & Integrations > Built-in Tools > Chronicle** (the only place it is configured), the **Chronicle observations** list under **Settings > Memory > Sources**, task-creation toggles, and tray/menu-bar controls
 
 Chronicle shares the Screen Recording prerequisite with computer use, but it is a different lane: local screen understanding rather than direct GUI control. Product-level behavior, testing, and privacy boundaries are documented in [Chronicle](chronicle.md).
 
@@ -609,7 +632,7 @@ excludes the slept time from the queue timeout, and resumes interrupted tasks.
 
 ## Keep-awake, quit confirmation and completion alerts
 
-Three desktop behaviours follow the tray settings (Settings > System & Security > Menu Bar);
+Three desktop behaviours follow the tray settings (Settings > General);
 all are on by default and none runs in headless mode.
 
 - **Keep-awake**: `KeepAwakeController` (`src/electron/power/keep-awake.ts`) holds an Electron

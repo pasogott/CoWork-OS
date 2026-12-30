@@ -72,6 +72,7 @@ import {
 } from "../../security/access-profile-paths";
 import { ENVIRONMENT_BROWSER_TOOLS } from "../../../shared/execution-environment";
 import { isDiskFormatCommand, matchesDangerousCommandRule } from "./command-risks";
+import { withoutOrdinaryDeletes } from "./ordinary-deletes";
 import { EXPLICIT_CONSENT_KINDS, type ExplicitConsentKind } from "../../../shared/explicit-consent";
 
 const SOURCE_PRECEDENCE: Record<string, number> = {
@@ -117,6 +118,12 @@ export interface PermissionEngineRequest {
    * question in Full access. requestApproval refuses it when nobody can answer a card.
    */
   askInFullAccess?: boolean;
+  /**
+   * Set by requestApproval for an external runtime in Full access, never by a tool: everyday
+   * deletes and putting back named files ask nothing. The person chose Full access to have that
+   * work done; what reaches far still asks (ordinary-deletes.ts).
+   */
+  allowOrdinaryDeletes?: boolean;
 }
 
 type PermissionFacts = {
@@ -1507,7 +1514,13 @@ export class PermissionEngine {
     const isShell =
       approvalType === "run_command" || toolName === "run_command" || toolName === "execute_code";
     const executableCommand = isShell ? maskShellDataArguments(rawCommand) : rawCommand;
-    const isIrreversibleCommand = isShell && isIrreversibleShellCommand(rawCommand);
+    const ordinary = request.allowOrdinaryDeletes === true;
+    const isIrreversibleCommand =
+      isShell && isIrreversibleShellCommand(rawCommand, { allowNamedFiles: ordinary });
+    const consentCommand =
+      isShell && ordinary
+        ? withoutOrdinaryDeletes(executableCommand, request.workspace.path)
+        : executableCommand;
     const isExternalFileAccess = approvalType === "external_file_access";
     const isDeleteLike =
       approvalType === "delete_file" ||
@@ -1537,9 +1550,9 @@ export class PermissionEngine {
       dangerous_shell:
         isShell &&
         (isIrreversibleCommand ||
-          matchesDangerousCommandRule(executableCommand) ||
-          isDiskFormatCommand(executableCommand) ||
-          runsSensitiveShellCommand(executableCommand)),
+          matchesDangerousCommandRule(consentCommand) ||
+          isDiskFormatCommand(consentCommand) ||
+          runsSensitiveShellCommand(consentCommand)),
       risk_gate: approvalType === "risk_gate",
       delete:
         approvalType === "delete_file" ||

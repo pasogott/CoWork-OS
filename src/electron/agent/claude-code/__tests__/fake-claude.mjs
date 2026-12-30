@@ -2,6 +2,7 @@
 // writes what it was started with to FAKE_LOG. It never contacts anything but the approval and hook URLs.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import readline from "node:readline";
 
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
@@ -12,7 +13,16 @@ if (args[0] === "--version") {
 const value = (flag) => args[args.indexOf(flag) + 1];
 const configPath = value("--mcp-config");
 const config = JSON.parse(fs.readFileSync(configPath, "utf8")).mcpServers.cowork;
-const stdin = JSON.parse(fs.readFileSync(0, "utf8"));
+const input = readline.createInterface({ input: process.stdin });
+const closed = new Promise((resolve) => input.once("close", resolve));
+const lines = input[Symbol.asyncIterator]();
+const nextMessage = async () => {
+  const { value: line } = await lines.next();
+  return line === undefined ? undefined : JSON.parse(line);
+};
+const stdin = await nextMessage();
+let added;
+let begun = false;
 fs.appendFileSync(
   process.env.FAKE_LOG,
   `${JSON.stringify({
@@ -59,9 +69,24 @@ const steps = JSON.parse(process.env.FAKE_STEPS);
 for (const step of resumed && process.env.FAKE_RESUME_STEPS
   ? JSON.parse(process.env.FAKE_RESUME_STEPS)
   : steps) {
-  if (step.init) print({ ...init, ...step.init });
+  // A command that a restart cut off gets a short turn of its own, before the message is read.
+  if (step.leftover) {
+    print(init);
+    print({ type: "result", subtype: "success", is_error: false, result: "" });
+  }
+  if (step.init) {
+    print({ ...init, ...step.init });
+    if (!begun) print({ type: "user", isReplay: true, uuid: stdin.uuid, message: stdin.message });
+    begun = true;
+  }
   if (step.raw) process.stdout.write(step.raw);
   if (step.print) print(step.print);
+  // A message added during the turn: "read" says so, as the program does with every message.
+  if (step.message) {
+    added = await nextMessage();
+    fs.appendFileSync(`${process.env.FAKE_LOG}.added`, `${JSON.stringify(added)}\n`);
+  }
+  if (step.read) print({ type: "user", isReplay: true, uuid: added.uuid, message: added.message });
   if (step.stderr) process.stderr.write(step.stderr);
   if (step.approve) {
     const { tool_use_id: id, tool_name: name, input } = step.approve;
@@ -101,3 +126,6 @@ for (const step of resumed && process.env.FAKE_RESUME_STEPS
   if (step.hang) await new Promise((resolve) => setTimeout(resolve, 60_000));
   if (step.exit !== undefined) process.exit(step.exit);
 }
+// Like the program, it stays until its input is closed, unless it gave no answer at all.
+if (steps.some((step) => step.print?.type === "result")) await closed;
+process.exit(0);

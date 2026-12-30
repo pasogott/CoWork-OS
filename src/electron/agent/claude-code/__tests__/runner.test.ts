@@ -32,6 +32,7 @@ describe("the arguments Claude Code is started with", () => {
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        "--replay-user-messages",
         "--permission-mode",
         "manual",
         "--setting-sources",
@@ -41,6 +42,8 @@ describe("the arguments Claude Code is started with", () => {
         "/tmp/mcp.json",
         "--permission-prompt-tool",
         "mcp__cowork__approve",
+        "--append-system-prompt",
+        "The person reads this conversation in the CoWork OS desktop app, not in a terminal. Files you make in the working folder are listed under your answer and open from there with a click; a video that your answer names by its file name, or a picture you just made, is shown right there. So name the result and don't give commands to copy, open or play it, unless they ask for one. If the working folder is a temporary one, say so in one short sentence and offer to copy the result to a folder they choose.",
         "--disable-slash-commands",
         "--no-chrome",
         "--tools",
@@ -92,6 +95,26 @@ describe("the arguments Claude Code is started with", () => {
     expect(cloud.slice(-2)).toEqual(["--model", "opus"]);
     const unknown = args({ model: "--dangerously-skip-permissions", effort: "all" }).join(" ");
     expect(unknown).not.toMatch(/--model|--effort|--dangerously/);
+  });
+
+  it("offers a second opinion nothing but reading, and refuses a start with more", () => {
+    const args = buildClaudeArgs({ mcpConfigPath: "/tmp/mcp.json", review: true });
+    expect(args[args.indexOf("--tools") + 1]).toBe("Glob,Grep,Read");
+    expect(args[args.indexOf("--permission-mode") + 1]).toBe("manual");
+    const start = (tools: string[]) =>
+      findUnsafeStart(
+        {
+          session_id: SESSION,
+          claude_code_version: "2.1.358",
+          permissionMode: "default",
+          mcp_servers: [{ name: "cowork", status: "connected" }],
+          tools,
+        },
+        false,
+        true,
+      );
+    expect(start(["Glob", "Grep", "Read"])).toBeNull();
+    expect(start(["Read", "Bash"])).toBe("unexpected tools are available");
   });
 
   it("recognizes a start without the checks in place", () => {
@@ -197,6 +220,38 @@ describe.skipIf(process.platform === "win32")("running Claude Code", () => {
     saved = undefined;
   });
   afterEach(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  it("holds a second opinion to reading in the folder, also with full access", async () => {
+    fs.writeFileSync(path.join(root, "a.ts"), "one");
+    getAccess.mockReturnValue("full");
+    const request = (tool_name: string, input: object) => ({
+      approve: { tool_use_id: tool_name, tool_name, input },
+    });
+    steps(
+      { init: { tools: ["Glob", "Grep", "Read"] } },
+      request("Read", { file_path: path.join(root, "a.ts") }),
+      request("Write", { file_path: path.join(root, "b.ts"), content: "x" }),
+      request("Bash", { command: "ls" }),
+      request("Read", { file_path: path.join(base, "log.jsonl") }),
+      done(),
+    );
+    // A file that the reviewed session makes meanwhile is not the reviewer's.
+    fs.writeFileSync(path.join(root, "made.png"), "x");
+    const result = await create({ review: true }).prompt("Check this");
+    expect(result.changedPaths ?? []).toEqual([]);
+    expect(ask).not.toHaveBeenCalled();
+    const [{ args }] = starts();
+    expect(args[args.indexOf("--tools") + 1]).toBe("Glob,Grep,Read");
+    // Every refusal is in the timeline as a failed step; only the read in the folder went on.
+    const failed = events.filter(
+      ({ type, payload }) => type === "tool_result" && payload.success === false,
+    );
+    expect(failed.map(({ payload }) => payload.tool)).toEqual([
+      "write_file",
+      "run_command",
+      "read_file",
+    ]);
+  });
 
   it("sends the prompt on stdin, reports the reply and cleans up", async () => {
     steps({ init: {} }, say("Working"), done());
@@ -321,6 +376,154 @@ describe.skipIf(process.platform === "win32")("running Claude Code", () => {
     expect(JSON.stringify(kept)).not.toContain("sk-ant-api03");
     expect(kept[1].payload.type).toBe("stdout");
     expect(JSON.stringify(kept[1])).toContain("REDACTED");
+  });
+
+  it("keeps with a result which file, page or words it was for", async () => {
+    const key = `sk-ant-api03-${"a1B2".repeat(20)}`;
+    const step = (id: string, name: string, input: unknown) => [
+      {
+        print: { type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } },
+      },
+      {
+        print: {
+          type: "user",
+          message: { content: [{ type: "tool_result", tool_use_id: id, content: "ok" }] },
+        },
+      },
+    ];
+    steps(
+      { init: {} },
+      ...step("a", "Read", { file_path: "notes.txt" }),
+      ...step("b", "WebFetch", { url: `https://example.com/a?key=${key}`, prompt: "Read it" }),
+      ...step("c", "WebSearch", { query: "launch dates" }),
+      done(),
+    );
+    await create().prompt("Go");
+    const results = events.filter(({ type }) => type === "tool_result");
+    expect(results.map(({ payload }) => payload.result)).toMatchObject([
+      { output: "ok", path: expect.stringContaining("notes.txt") },
+      { url: expect.stringContaining("https://example.com/a") },
+      { query: "launch dates" },
+    ]);
+    expect(JSON.stringify(results)).not.toContain("sk-ant-api03");
+  });
+
+  it("shows the picture it looked at, as it was then", async () => {
+    const input = { file_path: "still.png" };
+    const source = { type: "base64", media_type: "image/png", data: "eA==" };
+    const user = (content: unknown) => ({
+      print: {
+        type: "user",
+        message: { content: [{ type: "tool_result", tool_use_id: "a", content }] },
+      },
+    });
+    steps(
+      { init: {} },
+      {
+        print: {
+          type: "assistant",
+          message: { content: [{ type: "tool_use", id: "a", name: "Read", input }] },
+        },
+      },
+      user([{ type: "image", source }]),
+      done(),
+    );
+    await create().prompt("One");
+    expect(events.find((event) => event.type === "tool_result")?.payload).toMatchObject({
+      picturePath: expect.stringMatching(/^\.cowork\/tmp\/seen-pictures\/still-\w+\.png$/),
+      pictureSource: "still.png",
+    });
+  });
+
+  describe("a message added during the turn", () => {
+    const added = () =>
+      fs
+        .readFileSync(`${log}.added`, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line).message.content[0].text);
+    /** Adds the message once the program said "Working". */
+    const run = async (onRead: (read: boolean) => void) => {
+      const runner = create();
+      const turn = runner.prompt("Go");
+      await vi.waitFor(() =>
+        expect(events.some(({ payload }) => payload.message === "Working")).toBe(true),
+      );
+      return { runner, turn, taken: runner.addMessage("How long?", [], onRead) };
+    };
+
+    it("is read in the same turn, whose last answer counts", async () => {
+      steps(
+        { init: {} },
+        say("Working"),
+        { message: true },
+        done({ result: "First answer" }),
+        { init: {} },
+        { read: true },
+        done({ result: "Two minutes" }),
+      );
+      const onRead = vi.fn();
+      const { runner, turn, taken } = await run(onRead);
+      expect(taken).toBe(true);
+      expect((await turn).assistantText).toBe("Two minutes");
+      expect(onRead.mock.calls).toEqual([[true]]);
+      expect(added()).toEqual(["How long?"]);
+      expect(starts()).toHaveLength(1);
+      // Nothing runs any more, so the next message needs a turn of its own.
+      expect(runner.addMessage("Again", [], onRead)).toBe(false);
+    });
+
+    it("is told when the turn starts to take messages", async () => {
+      steps({ init: {} }, say("Working"), { message: true }, { read: true }, done({}));
+      const onRead = vi.fn();
+      const taken: boolean[] = [];
+      const runner = create({
+        onReady: () => taken.push(runner.addMessage("How long?", [], onRead)),
+      });
+      const turn = runner.prompt("Go");
+      expect(runner.addMessage("Too early", [], vi.fn())).toBe(false);
+      await turn;
+      expect(taken).toEqual([true]);
+      expect(onRead.mock.calls).toEqual([[true]]);
+    });
+
+    it("is taken when a cut-off command had a short turn of its own first", async () => {
+      steps(
+        { leftover: true },
+        { wait: 50 },
+        { init: {} },
+        say("Working"),
+        { message: true },
+        { read: true },
+        done({ result: "Two minutes" }),
+      );
+      const onRead = vi.fn();
+      const { turn, taken } = await run(onRead);
+      expect(taken).toBe(true);
+      expect((await turn).assistantText).toBe("Two minutes");
+      expect(onRead.mock.calls).toEqual([[true]]);
+    });
+
+    it("does not take the end of that short turn for an answer", async () => {
+      steps({ leftover: true }, { init: {} }, say("Working"), { exit: 1 });
+      await expect(create().prompt("Go")).rejects.toThrow();
+    });
+
+    it("is reported as unread when the turn ends or is stopped first", async () => {
+      steps({ init: {} }, say("Working"), { message: true }, { exit: 1 });
+      const onRead = vi.fn();
+      const crashed = await run(onRead);
+      await expect(crashed.turn).rejects.toThrow();
+      expect(onRead.mock.calls).toEqual([[false]]);
+
+      events = [];
+      onRead.mockClear();
+      steps({ init: {} }, say("Working"), { message: true }, { hang: true });
+      const stopped = await run(onRead);
+      await stopped.runner.cancel();
+      expect((await stopped.turn).stopReason).toBe("cancelled");
+      expect(onRead.mock.calls).toEqual([[false]]);
+    });
   });
 
   it("shows a background command until it ends, and waits for it", async () => {
@@ -635,6 +838,38 @@ describe.skipIf(process.platform === "win32")("running Claude Code", () => {
     env.FAKE_VERSION = "2.0.0";
     await expect(create().prompt("Go")).rejects.toMatchObject({ reason: "version" });
     expect(fs.existsSync(log)).toBe(false);
+  });
+
+  it("goes on in an empty folder when a restart removed the temporary one", async () => {
+    vi.stubEnv("COWORK_USER_DATA_DIR", base);
+    try {
+      const folder = path.join(base, "cowork-os-temp", "ui-session-a");
+      const workspace = {
+        id: "__temp_workspace__:ui-session-a",
+        path: folder,
+        isTemp: true,
+        permissions: { read: true, write: true, shell: true, network: true },
+      } as Workspace;
+      saved = SESSION;
+      steps({ init: {} }, done());
+      env.FAKE_RESUME_STEPS = JSON.stringify([{ init: {} }, done({ result: "Continued" })]);
+      const more = { getWorkspace: () => workspace };
+      expect((await create(more).prompt("More")).assistantText).toBe("Continued");
+      expect(starts()[0].cwd).toBe(folder);
+      expect(starts()[0].args.slice(-2)).toEqual(["--resume", SESSION]);
+      expect(starts()[0].stdin.message.content[0].text).toMatch(/made again, empty[^]*More$/);
+      const lost = () =>
+        events.filter((event) =>
+          String(event.payload.message).includes("temporary folder was gone"),
+        );
+      expect(lost()).toHaveLength(1);
+
+      await create(more).prompt("Again");
+      expect(lost()).toHaveLength(1);
+      expect(starts()[1].stdin.message.content[0].text).toBe("Again");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("continues the saved conversation, or says so when it is gone", async () => {
