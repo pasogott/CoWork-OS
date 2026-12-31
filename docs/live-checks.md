@@ -4,6 +4,8 @@
 
 Except for `npm run dev`, every check here uses a throwaway profile and local stand-ins for models and services. None needs an account, and none touches your own CoWork OS data.
 
+On a Mac, checks that start the app or an agent program keep their throwaway files in `.cowork-qa-tmp`, beside your main checkout instead of in the system's temporary folder. They write and run small scripts, and Microsoft Defender can stop at those there and ask you to send one in. If your antivirus software excludes the folder that holds your projects, this folder is covered too. A new script of that kind calls `useQaTemp()` from `scripts/qa/qa-temp.mjs`.
+
 ## 1. Build what you changed
 
 The checks run the compiled app, so an old build tests old code.
@@ -73,9 +75,11 @@ Pick the rows that match your change, not the whole table. Most take under a min
 | Personal apps (`src/electron/personal-apps/`) | `node scripts/qa/personal-apps-smoke.mjs` | An app can be made, opened and used |
 | Saved logins in the browser | `node scripts/qa/private-browser-vault-smoke.mjs` | Logins are filled only after approval |
 | Approvals, permissions, tool policy (`src/electron/security/`) | `node scripts/qa/approval-boundary-smoke.cjs` and `npm run qa:security:harness` | Nothing runs without the approval it needs |
+| New project in Studio | `node scripts/qa/drive-desktop.mjs scripts/qa/studio-start.mjs --sessions=1 --theme=calm --size=1440x900 --shots=/tmp/cowork-studio-start` | One sentence makes the folder and the project, its lead agent plans the work items, and the full form keeps what was typed |
 | Studio projects | `node scripts/qa/drive-desktop.mjs scripts/qa/studio-projects.mjs --sessions=2 --theme=calm --size=1440x900 --shots=/tmp/cowork-projects` | Check writing, research and general projects, handovers, version-specific reviews, a CPU job, selected retrieval, a server agent, restart and the saved folder menu. Uses Python 3, local program fixtures and an isolated profile. |
 | Studio (`src/electron/studio/`, `src/renderer/components/film-studio/`) | `node scripts/qa/drive-desktop.mjs scripts/qa/studio.mjs --sessions=2 --theme=calm --shots=/tmp/cowork-studio` | Make and review a cut with a scripted model, GPU machine and server programs. Check the crew's message limit, a protected render form, all 48 frames across restart, a manual handover, a note reaching its chosen agent and the built-in program logos. Set `STUDIO_LOOKS=1` for more themes and sizes. Requires `python3` and uses `ffmpeg` for video playback when available. |
 | Claude Code sessions (`src/electron/agent/claude-code/`) | `node scripts/qa/local-agent-cli-smoke.mjs`, and with `--long-wait` for a card left open for 5.5 minutes | The installed Claude Code follows the access menu: it asks and can't skip a card, decides itself in auto mode, or runs without cards, always inside CoWork's hard limits. Uses a temporary configuration, a dummy key and a local model; skips when Claude Code is not installed |
+| Connectors and skills in other agents (`src/electron/agent/shared-tools/`) | `node scripts/qa/drive-desktop.mjs scripts/qa/shared-tools-steps.mjs --sessions=0 --theme=calm --shots=/tmp/cowork-shared-tools` | Stand-ins for Claude Code and an added agent call a made-up connector. One card for each change, for the added agent also in Full access, no "Always allow", and a declined call never reaches the connector |
 | Connector approvals, pausing, recovery | `node scripts/qa/connector-approval-smoke.cjs`, `node scripts/qa/connector-pause-smoke.cjs`, `node scripts/qa/external-pause-smoke.cjs`, `node scripts/qa/record-recovery-smoke.cjs` | Writes are approved, stop when paused and are not repeated |
 | Database workers, async database code (`src/electron/database/`) | `node scripts/qa/database-worker-smoke.mjs` | The workers start in the desktop, daemon and CLI builds |
 | File search and indexing | `node scripts/qa/file-discovery-smoke.cjs` | File discovery works in all three builds |

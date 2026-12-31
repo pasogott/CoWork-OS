@@ -40,6 +40,7 @@ const VALID: Record<StudioMethodName, Record<string, unknown>> = {
   "projects.list": { archived: false },
   "projects.get": { projectId: "book" },
   "projects.save": { kind: "writing", workspaceId: WORKSPACE, folder: "", name: "Book", brief: "" },
+  "projects.start": { kind: "film", name: "Boat", brief: "Make a film about a boat." },
   "items.save": {
     projectId: "book",
     code: "ch1",
@@ -109,6 +110,8 @@ const VALID: Record<StudioMethodName, Record<string, unknown>> = {
   "machines.check": { machineId: "m-1" },
   "machines.trust": { machineId: "m-1", fingerprint: "SHA256:abc" },
   "machines.dismissAlert": { alertId: "idle:m-1" },
+  "machines.inClouds": { machineId: "m-1" },
+  "machines.follow": { machineId: "m-1", cloud: "lambda", instanceId: "i-1" },
   "machines.monthLimit": { usd: null },
   "jobs.start": {
     ...film,
@@ -255,6 +258,9 @@ describe("requests to the Studio", () => {
     ["projects.save", { fps: 24 }],
     ["projects.save", { kind: "film" }],
     ["projects.save", { kind: "unsupported" }],
+    ["projects.start", { brief: " " }],
+    ["projects.start", { path: "/Users/someone" }],
+    ["projects.start", { place: { workspaceId: WORKSPACE, folder: "../other" } }],
     ["items.save", { code: "../item" }],
     ["items.save", { id: "ch1" }],
     ["items.remove", { revision: 0 }],

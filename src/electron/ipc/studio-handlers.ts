@@ -185,6 +185,17 @@ export const STUDIO_REQUEST_SCHEMAS: Schemas = {
     z.object({ ...projectFields, kind: z.enum(STUDIO_WORK_KINDS) }).strict(),
     z.object({ ...projectFields, kind: z.literal("film"), ...video }).strict(),
   ]),
+  "projects.start": z
+    .object({
+      kind: z.enum([...STUDIO_WORK_KINDS, "film"]),
+      name: someLine(STUDIO_LIMITS.name),
+      brief: text(STUDIO_LIMITS.brief).refine((brief) => brief.trim().length > 0, "Can't be empty"),
+      place: z
+        .object({ workspaceId: WorkspaceIdSchema, folder: relativeFolder })
+        .strict()
+        .optional(),
+    })
+    .strict(),
   "items.save": z.union([
     z.object(itemFields).strict(),
     z.object({ ...itemFields, id, revision }).strict(),
@@ -324,6 +335,8 @@ export const STUDIO_REQUEST_SCHEMAS: Schemas = {
   "machines.check": z.object({ machineId: id }).strict(),
   "machines.trust": z.object({ machineId: id, fingerprint: someLine(200) }).strict(),
   "machines.dismissAlert": z.object({ alertId: someLine(200) }).strict(),
+  "machines.inClouds": z.object({ machineId: id }).strict(),
+  "machines.follow": z.object({ machineId: id, cloud, instanceId: someLine(200) }).strict(),
   "machines.monthLimit": z.object({ usd: z.number().min(0).max(1_000_000).nullable() }).strict(),
 
   "jobs.start": z
@@ -436,6 +449,7 @@ const RATE_LIMITS: Partial<Record<StudioMethodName, RateLimit>> = {
   // These walk a folder, copy files or start a turn.
   "shots.detect": perMinute(20),
   "cuts.detect": perMinute(20),
+  "projects.start": perMinute(20),
   "seats.add": perMinute(20),
   "seats.deliver": perMinute(30),
   "messages.send": perMinute(30),
@@ -448,9 +462,11 @@ const RATE_LIMITS: Partial<Record<StudioMethodName, RateLimit>> = {
   "jobs.again": RATE_LIMIT_CONFIGS.expensive,
   "jobs.sync": RATE_LIMIT_CONFIGS.expensive,
   "clouds.offers": perMinute(20),
+  "machines.inClouds": perMinute(20),
   // Money and keys.
   "clouds.saveKey": RATE_LIMIT_CONFIGS.limited,
   "clouds.removeKey": RATE_LIMIT_CONFIGS.limited,
+  "machines.follow": RATE_LIMIT_CONFIGS.limited,
   "machines.monthLimit": RATE_LIMIT_CONFIGS.limited,
   "rentals.rent": RATE_LIMIT_CONFIGS.limited,
   "rentals.end": RATE_LIMIT_CONFIGS.limited,

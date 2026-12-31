@@ -4,9 +4,30 @@ Studio brings agents, files, work assignments and Linux machines together around
 Open **Studio** in the desktop sidebar or choose **Open in Studio** in a saved folder’s menu.
 The folder menu filters the list and preselects that folder for new projects.
 
+Choose **New project** and say what you want done. One sentence is enough. **Start** makes the
+project and adds one agent, **@lead**, which plans the work, begins and submits files for you
+to approve.
+
 ## Start a project
 
-Choose **New project**, pick a type and folder, then name the project and write a brief.
+**New project** asks what you want to get done. The rest is chosen for you. Your words become the
+brief that every agent reads, and the project's name comes from them. You can change both later.
+
+**Options** shows the choices:
+
+- **Folder.** A new one in `CoWork Projects` in your home folder, named after your request.
+  Use **Choose…** to work with files you already have. They stay where they are.
+- **Model.** `@lead` works with the provider CoWork uses now, or the first one that is ready.
+  It gets your usual access and uses that account as soon as you press **Start**.
+- **Type.** General, or one of the types in the table below. A film starts at 1920 × 1080 and
+  24 frames per second, which you can change in its settings.
+- **Set it up myself.** The full form with type, folder, name and brief. It adds no agent and
+  starts nothing.
+
+If no model is connected, **Connect a model** opens Settings and keeps what you wrote. An agent you
+added yourself, such as Codex, needs your yes to Full access, so you add it in **Crew** after the
+project is made.
+
 Each project has its own channel, crew, reservations, jobs and review records. Project types
 suggest roles and examples. They never sign in to a service or grant access to a machine.
 
@@ -24,6 +45,9 @@ If someone changes project settings while your form is open, copy your draft and
 to compare it with the latest settings.
 
 ### Assign and hand over work
+
+`@lead` does these steps by itself for a described project. Use them to add more agents, or to
+assign the work yourself.
 
 1. In **Crew**, add agents. Choose the program or model for each one and give it a role.
    An empty first task adds the agent without starting a turn.
@@ -189,6 +213,21 @@ that writes to the folder can still replace a file. Use separate filenames for p
 **Machines** lists connected Linux hosts and [GPU machines](cloud-gpu.md). It shows available
 readings for load, memory, temperature, free disk, running jobs and cost. A
 reading the machine does not give is shown as "–".
+
+### When a server you added is replaced
+
+Rented servers often come back with another address. When a machine you added by hand does not
+answer, choose **New address…** on its card or alert:
+
+- With a cloud key saved, CoWork lists the machines running in your Lambda, Shadeform and Runpod
+  accounts, and says when none of them has the old address any more. Choose the new one to take over
+  its address and price.
+- Or paste the new address, or the whole `ssh` command from your provider's page.
+
+The machine keeps its name, key file, folder and project access. CoWork shows the fingerprint of the
+new server before it sends anything there. Jobs of the old server do not continue on the new one.
+**Remove…** takes the machine off the list and ends nothing at the provider. Machines that you
+rented in CoWork follow their provider's address by themselves.
 
 ### Rent a machine
 

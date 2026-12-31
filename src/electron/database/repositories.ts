@@ -91,6 +91,7 @@ import {
   hasRunningOrchestrationRunRootedAt,
 } from "./orchestration-records-sql";
 import { findTaskIdsStartedBy, isTaskInTemporarySession } from "./temporary-session-sql";
+import { deleteWorkSessionsOfTask } from "./work-session-retention-sql";
 import { removeWorkspaceWithHistory, workspaceRemovalBlockers } from "./workspace-removal-sql";
 import { deleteWorkspaceMemoriesOlderThan } from "../memory/memory-retention-sql";
 import {
@@ -98,6 +99,7 @@ import {
   flushPendingTimelineTask,
   pendingTimelineTaskRows,
 } from "./timeline-write-registry";
+import { keepTemporaryDataInFiles, keepTemporaryDataInMemory } from "./connection";
 import { DeferredEventMigrations } from "./deferred-event-migrations";
 import { applyMigratedEventParams, migratedEventParams } from "./migrated-event-sql";
 import { type MemoryEmbeddingRow, upsertMemoryEmbeddingRows } from "./memory-embedding-sql";
@@ -2275,9 +2277,9 @@ export class TaskStore {
 
   /**
    * Delete a task and everything that references it. Conversation records derived from the
-   * task (durable context, transcript span index rows, and the orchestration runs rooted at
-   * it, whose nodes hold the prompts and results of the work it delegated) always go with
-   * it. Learned memory derived from it (archive memories, KG facts, Playbook evidence) is
+   * task (its work session, durable context, transcript span index rows, and the
+   * orchestration runs rooted at it, whose nodes hold the prompts and results of the work
+   * it delegated) always go with it. Learned memory derived from it (archive memories, KG facts, Playbook evidence) is
    * deleted only when `purgeDerivedMemory` is set, which an explicit user delete does
    * (SEC-15); automatic session retention leaves learned memory to memory retention and
    * only unlinks it. The tasks it started are kept and lose their parent link.
@@ -2288,6 +2290,9 @@ export class TaskStore {
     const purgeDerivedMemory = options?.purgeDerivedMemory === true;
     // Use transaction to ensure atomic deletion
     const deleteTransaction = this.db.transaction((taskId: string) => {
+      // The session copy of the timeline, while the task's events still say what is its own.
+      deleteWorkSessionsOfTask(this.db, taskId);
+
       // Delete related records from all tables with foreign keys to tasks
       const deleteEvents = this.db.prepare("DELETE FROM task_events WHERE task_id = ?");
       deleteEvents.run(taskId);
@@ -4943,7 +4948,13 @@ export class TaskEventRepository {
     const pageSize = (this.db.pragma("page_size") as { page_size: number }[])[0]?.page_size ?? 4096;
     const freelistMB = (freelistCount * pageSize) / (1024 * 1024);
     if (freelistMB < thresholdMB) return false;
-    this.db.exec("VACUUM");
+    // VACUUM builds a copy of the whole database in temporary storage.
+    keepTemporaryDataInFiles(this.db);
+    try {
+      this.db.exec("VACUUM");
+    } finally {
+      keepTemporaryDataInMemory(this.db);
+    }
     return true;
   }
 }

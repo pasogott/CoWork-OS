@@ -179,7 +179,13 @@ import {
   projectTimelineEvent,
   type TimelineProjectionFailure,
 } from "../sessions/timeline-projection";
-import { pruneTaskEventsWithWorker, readStorageStats } from "../database/async/maintenance";
+import {
+  cleanUpWorkSessions,
+  pruneTaskEventsWithWorker,
+  pruneWorkSessionItems,
+  readStorageStats,
+  vacuumInWorker,
+} from "../database/async/maintenance";
 import { performance } from "perf_hooks";
 import { ControlPlaneCoreService } from "../control-plane/ControlPlaneCoreService";
 import {
@@ -626,6 +632,7 @@ import {
 import { extractCanonicalTaskImpactMetrics } from "./canonical-task-impact";
 import { getBackgroundProcessManager } from "./tools/background-processes";
 import { ToolResultSpillStore } from "./tool-result-spill-store";
+import { toWindowTaskEvent } from "./window-task-event";
 import { emitCorrectionLearningSignal } from "../agents/heartbeat-signal-bus";
 import { InFlightWork } from "../utils/in-flight-work";
 import {
@@ -1271,6 +1278,7 @@ export class AgentDaemon extends EventEmitter {
   private eventWaitRegistry?: EventWaitRegistry;
   private eventWaitSweepRunning = false;
   private vacuumRetryHandle?: ReturnType<typeof setTimeout>;
+  private vacuumRunning = false;
   /** Set when timeline projections run in the database worker for this run (DB3). */
   private timelineProjection: TimelineProjectionQueue | null = null;
   /** Set with `timelineProjection`: timeline rows are inserted by the worker as well. */
@@ -2279,7 +2287,8 @@ export class AgentDaemon extends EventEmitter {
    */
   private async runDatabaseMaintenance(): Promise<void> {
     try {
-      const repo = new TaskEventRepository(this.dbManager.getDatabase());
+      const db = this.dbManager.getDatabase();
+      const repo = new TaskEventRepository(db);
       // Before old events are cleared: they are the only record of these files.
       await this.recordMissedSessionOutputs().catch((error) =>
         log.warn("Could not save the files of earlier sessions to the Library:", error),
@@ -2291,6 +2300,19 @@ export class AgentDaemon extends EventEmitter {
         ? await pruneTaskEventsWithWorker(worker, 90)
         : await repo.pruneOldEvents(90);
       if (pruned > 0) log.info(`DB maintenance: pruned ${pruned} old events`);
+      await cleanUpWorkSessions(worker, db)
+        .then(({ sessions, items, snapshots }) => {
+          if (sessions + snapshots === 0) return;
+          log.info(
+            `DB maintenance: removed ${sessions} work sessions of deleted tasks ` +
+              `(${items} items) and ${snapshots} snapshot copies`,
+          );
+        })
+        .catch((error) => log.warn("DB maintenance: work session clean-up failed:", error));
+      const prunedItems = await pruneWorkSessionItems(worker, db, 90);
+      if (prunedItems > 0) {
+        log.info(`DB maintenance: pruned ${prunedItems} old work session items`);
+      }
       await this.runTranscriptMaintenance(90);
       if (worker) {
         const stats = await readStorageStats(worker);
@@ -2298,7 +2320,7 @@ export class AgentDaemon extends EventEmitter {
           `DB maintenance: ${Math.round(stats.freelistBytes / 1048576)} MB free of ${Math.round((stats.pageCount * stats.pageSize) / 1048576)} MB`,
         );
       }
-      this.vacuumWhenIdle(500);
+      await this.vacuumWhenIdle(500);
       await this.runSessionAutoPrune(repo);
       await this.runSessionHousekeeping().catch((error) =>
         log.warn("Session cleanup failed:", error),
@@ -2351,19 +2373,25 @@ export class AgentDaemon extends EventEmitter {
   /**
    * A full VACUUM holds the write lock for its whole duration and cannot be chunked,
    * so it runs only while this runtime has no running or queued tasks. Otherwise it is
-   * retried every 30 minutes with the lowest threshold requested so far.
+   * retried every 30 minutes with the lowest threshold requested so far. It runs in a worker
+   * of its own; the host runs it only when the database worker is turned off for this run.
    */
-  private vacuumWhenIdle(thresholdMb: number): void {
-    if (this.shutdownRequested) return;
+  private async vacuumWhenIdle(thresholdMb: number): Promise<void> {
+    if (this.shutdownRequested || this.vacuumRunning) return;
     const status = this.queueManager.getStatus();
     if (status.runningCount === 0 && status.queuedCount === 0) {
+      this.vacuumRunning = true;
       try {
-        const vacuumed = new TaskEventRepository(this.dbManager.getDatabase()).vacuumIfNeeded(
-          thresholdMb,
-        );
+        const db = this.dbManager.getDatabase();
+        const worker = await getDatabaseClient();
+        const vacuumed = worker
+          ? await vacuumInWorker(db, worker, thresholdMb)
+          : new TaskEventRepository(db).vacuumIfNeeded(thresholdMb);
         if (vacuumed) log.info(`DB maintenance: vacuumed (freelist threshold ${thresholdMb} MB)`);
       } catch (error) {
         log.warn("DB maintenance: VACUUM failed:", error);
+      } finally {
+        this.vacuumRunning = false;
       }
       return;
     }
@@ -2378,7 +2406,7 @@ export class AgentDaemon extends EventEmitter {
         this.vacuumRetryHandle = undefined;
         const pendingThreshold = this.pendingVacuumThresholdMb ?? thresholdMb;
         this.pendingVacuumThresholdMb = undefined;
-        this.vacuumWhenIdle(pendingThreshold);
+        void this.vacuumWhenIdle(pendingThreshold);
       },
       30 * 60 * 1000,
     );
@@ -2412,7 +2440,7 @@ export class AgentDaemon extends EventEmitter {
     });
 
     if (autoPrune.vacuum === true) {
-      this.vacuumWhenIdle(0);
+      await this.vacuumWhenIdle(0);
     }
     saveSessionRetentionSettings({
       ...settings,
@@ -3493,6 +3521,7 @@ export class AgentDaemon extends EventEmitter {
   }
 
   flushTimelineProjections(taskId?: string, timeoutMs?: number): Promise<void> {
+    this.timelineWriter?.sendNow();
     return this.timelineProjection?.flush(taskId, timeoutMs) ?? Promise.resolve();
   }
 
@@ -6821,16 +6850,6 @@ export class AgentDaemon extends EventEmitter {
     }
   }
 
-  /** Keep team channels conversational while allowing task turns to use tools. */
-  private prepareBotTeamAgentConfig(agentConfig: AgentConfig, teamId: string): AgentConfig {
-    return (
-      normalizeBotConversationAgentConfig({ ...agentConfig, botTeamId: teamId }) || {
-        ...agentConfig,
-        botTeamId: teamId,
-      }
-    );
-  }
-
   private logTaskIntentRouted(
     taskId: string,
     derived: ReturnType<AgentDaemon["deriveTaskStrategy"]>,
@@ -9797,11 +9816,6 @@ export class AgentDaemon extends EventEmitter {
     this.finishQueueSlot(taskId);
   }
 
-  private async finishQueueSlotAsync(taskId: string): Promise<void> {
-    this.releaseComputerUseSession(taskId);
-    await this.queueManager.onTaskFinished(taskId);
-  }
-
   /**
    * Request approval from user for an action
    */
@@ -10726,6 +10740,8 @@ export class AgentDaemon extends EventEmitter {
       toolName: string;
       details?: Any;
       allowPersistence?: boolean;
+      /** The caller shows its card in Full access too (see requestApproval's option). */
+      askInFullAccess?: boolean;
     },
   ): Promise<PermissionEvaluationResult> {
     const result = await this.evaluatePermissionRequest(
@@ -10734,8 +10750,8 @@ export class AgentDaemon extends EventEmitter {
       {
         ...(opts.details && typeof opts.details === "object" ? opts.details : {}),
         tool: opts.toolName,
-        // Only requestApproval sets this (see its option).
-        askInFullAccess: undefined,
+        // Never taken from the details, which a tool's input can reach.
+        askInFullAccess: opts.askInFullAccess === true ? true : undefined,
         allowOrdinaryDeletes: undefined,
       },
       opts.allowPersistence !== false,
@@ -11735,6 +11751,7 @@ export class AgentDaemon extends EventEmitter {
    * so deliver it like a message typed into the composer: the running step
    * reads it at its next turn boundary.
    */
+  // oxlint-disable-next-line no-unused-private-class-members -- called through the prototype
   private relayApprovalReply(taskId: string, response: InputRequestResponse): void {
     if (response.status !== "submitted") return;
     const reply = Object.values(response.answers || {})
@@ -16931,11 +16948,12 @@ export class AgentDaemon extends EventEmitter {
     // Emit to renderer process via IPC
     if (!suppressRendererBroadcast) {
       const windows = getAllElectronWindows();
+      const windowEvent = toWindowTaskEvent(timelineEnvelope, effectiveType);
       windows.forEach((window) => {
         // Check if window is still valid before sending
         try {
           if (!window.isDestroyed() && window.webContents && !window.webContents.isDestroyed()) {
-            window.webContents.send(IPC_CHANNELS.TASK_EVENT, timelineEnvelope);
+            window.webContents.send(IPC_CHANNELS.TASK_EVENT, windowEvent);
             if (effectiveType === "learning_progress") {
               window.webContents.send(IPC_CHANNELS.TASK_LEARNING_EVENT, event.payload);
             }
@@ -17209,6 +17227,7 @@ export class AgentDaemon extends EventEmitter {
     if (key) this.externalFileApprovalGrants.set(key, Date.now() + APPROVAL_GRANT_TTL_MS);
   }
 
+  // oxlint-disable-next-line no-unused-private-class-members -- called through the prototype
   private recordApprovalDenial(
     taskId: string,
     type: string,
