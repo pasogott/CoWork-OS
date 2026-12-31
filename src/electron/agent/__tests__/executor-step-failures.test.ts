@@ -823,7 +823,7 @@ describe("TaskExecutor executeStep failure handling", () => {
 
   it("recognizes a missing future output probe without masking source or permission failures", () => {
     executor = createExecutorWithStubs([], {});
-    const tempDir = fs.mkdtempSync("/tmp/cowork-future-artifact-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-future-artifact-"));
     const sourcePath = path.join(tempDir, "meeting-notes.txt");
     const outputPath = path.join(tempDir, "action-items.md");
     (executor as Any).workspace.path = tempDir;
@@ -881,7 +881,7 @@ describe("TaskExecutor executeStep failure handling", () => {
 
   it("reconciles a no-file-changes summary when the requested output was created", () => {
     executor = createExecutorWithStubs([], {});
-    const tempDir = fs.mkdtempSync("/tmp/cowork-summary-output-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-summary-output-"));
     (executor as Any).workspace.path = tempDir;
     (executor as Any).fileOperationTracker.getCreatedFiles = vi
       .fn()
@@ -1164,7 +1164,7 @@ describe("TaskExecutor executeStep failure handling", () => {
       ],
       {},
     );
-    const tempDir = fs.mkdtempSync("/tmp/cowork-dup-bypass-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-dup-bypass-"));
     (executor as Any).workspace.path = tempDir;
     (executor as Any).toolCallDeduplicator.checkDuplicate = vi
       .fn()
@@ -3468,7 +3468,7 @@ relationship_memory:
         },
       },
     );
-    const tempDir = fs.mkdtempSync("/tmp/cowork-doc-alias-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-doc-alias-"));
     (executor as Any).workspace.path = tempDir;
     fs.writeFileSync(path.join(tempDir, "sample_inner_world.docx"), "docx-bytes");
 
@@ -4720,7 +4720,7 @@ relationship_memory:
 
   it("does not treat directory-only mutation evidence as satisfying write contract", () => {
     executor = createExecutorWithStubs([textResponse("done")], {});
-    const tempDir = fs.mkdtempSync("/tmp/cowork-dir-evidence-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-dir-evidence-"));
     (executor as Any).workspace.path = tempDir;
     const dirPath = path.join(tempDir, "backend/src/services/ais");
     fs.mkdirSync(dirPath, { recursive: true });
@@ -4836,7 +4836,7 @@ relationship_memory:
       ],
       {},
     );
-    const tempDir = fs.mkdtempSync("/tmp/cowork-run-command-write-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-run-command-write-"));
     (executor as Any).workspace.path = tempDir;
     (executor as Any).toolRegistry.executeTool = vi.fn(async (name: string) => {
       if (name === "run_command") {
@@ -4864,7 +4864,7 @@ relationship_memory:
   });
 
   it("treats a verified run_command file update as satisfying edit_file contract", async () => {
-    const tempDir = fs.mkdtempSync("/tmp/cowork-run-command-edit-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-run-command-edit-"));
     const targetPath = path.join(tempDir, "marker.txt");
     fs.writeFileSync(targetPath, "BEFORE");
     executor = createExecutorWithStubs(
@@ -4915,7 +4915,7 @@ relationship_memory:
       ],
       {},
     );
-    const tempDir = fs.mkdtempSync("/tmp/cowork-run-command-event-write-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-run-command-event-write-"));
     const mutationEvents: Any[] = [];
     (executor as Any).workspace.path = tempDir;
     (executor as Any).daemon.getTaskEvents = vi.fn((_taskId: string, opts?: Any) => {
@@ -5234,7 +5234,7 @@ relationship_memory:
 
   it("does not treat run_command path mentions without a real file write as mutation evidence", () => {
     executor = createExecutorWithStubs([textResponse("done")], {});
-    const tempDir = fs.mkdtempSync("/tmp/cowork-run-command-path-only-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-run-command-path-only-"));
     (executor as Any).workspace.path = tempDir;
 
     try {
@@ -5259,7 +5259,7 @@ relationship_memory:
 
   it("does not treat directory-only run_command mutations as satisfying write contract", () => {
     executor = createExecutorWithStubs([textResponse("done")], {});
-    const tempDir = fs.mkdtempSync("/tmp/cowork-run-command-dir-only-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-run-command-dir-only-"));
     (executor as Any).workspace.path = tempDir;
 
     try {
@@ -5291,7 +5291,7 @@ relationship_memory:
       { name: "list_directory", description: "", input_schema: { type: "object", properties: {} } },
       { name: "read_file", description: "", input_schema: { type: "object", properties: {} } },
     ]);
-    const tempDir = fs.mkdtempSync("/tmp/cowork-required-write-checkpoint-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-required-write-checkpoint-"));
     (executor as Any).workspace.path = tempDir;
     (executor as Any).toolRegistry.executeTool = vi.fn(async (name: string, input: Any) => {
       if (name === "create_directory") {
@@ -5340,7 +5340,7 @@ relationship_memory:
         },
       },
     );
-    const tempDir = fs.mkdtempSync("/tmp/cowork-pptx-missing-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-pptx-missing-"));
     (executor as Any).workspace.path = tempDir;
 
     const step: Any = {
@@ -5371,7 +5371,7 @@ relationship_memory:
         write_file: { success: true, path: "KARU_Whitepaper.md" },
       },
     );
-    const tempDir = fs.mkdtempSync("/tmp/cowork-write-file-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-write-file-"));
     (executor as Any).workspace.path = tempDir;
     fs.writeFileSync(path.join(tempDir, "KARU_Whitepaper.md"), "# KARU");
 
@@ -5634,7 +5634,7 @@ relationship_memory:
         write_file: { success: true, path: "report.md" },
       },
     );
-    const tempDir = fs.mkdtempSync("/tmp/cowork-meta-step-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-meta-step-"));
     (executor as Any).workspace.path = tempDir;
     fs.writeFileSync(path.join(tempDir, "report.md"), "# Findings");
 
@@ -5970,7 +5970,7 @@ relationship_memory:
         write_file: { success: true, path: "report.md" },
       },
     );
-    const tempDir = fs.mkdtempSync("/tmp/cowork-inspection-step-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-inspection-step-"));
     (executor as Any).workspace.path = tempDir;
     fs.writeFileSync(path.join(tempDir, "report.md"), "# Findings");
 
@@ -6300,7 +6300,7 @@ relationship_memory:
         read_file: { success: true, path: "styles.css", content: "/* styles */" },
       },
     );
-    const tempDir = fs.mkdtempSync("/tmp/cowork-prior-mutation-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-prior-mutation-"));
     (executor as Any).workspace.path = tempDir;
     (executor as Any).task.prompt = "Refine the landing page styles.";
     fs.writeFileSync(path.join(tempDir, "styles.css"), "/* previous */");
@@ -6353,7 +6353,7 @@ relationship_memory:
         read_file: { success: true, path: "styles.css", content: "/* styles */" },
       },
     );
-    const tempDir = fs.mkdtempSync("/tmp/cowork-prior-mutation-explicit-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-prior-mutation-explicit-"));
     (executor as Any).workspace.path = tempDir;
     fs.writeFileSync(path.join(tempDir, "styles.css"), "/* previous */");
     const normalizedTarget = path.resolve(tempDir, "styles.css").replace(/\\/g, "/").toLowerCase();
@@ -6474,7 +6474,7 @@ relationship_memory:
       Array.from({ length: 8 }, () => textResponse("Waiting to perform the command.")),
       {},
     );
-    const tempDir = fs.mkdtempSync("/tmp/cowork-delayed-bootstrap-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-delayed-bootstrap-"));
     (executor as Any).workspace.path = tempDir;
     const target = path.join(tempDir, "qa-cancel-mid-shell.txt");
     const step: Any = {
@@ -6550,7 +6550,7 @@ relationship_memory:
 
   it("suggests the right directory and basename without writing either", async () => {
     executor = createExecutorWithStubs([textResponse("OK")], {});
-    const tempDir = fs.mkdtempSync("/tmp/cowork-bootstrap-synth-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-bootstrap-synth-"));
     (executor as Any).workspace.path = tempDir;
 
     const step: Any = {
@@ -6652,7 +6652,7 @@ relationship_memory:
         },
       },
     );
-    const tempDir = fs.mkdtempSync("/tmp/cowork-pptx-alias-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-pptx-alias-"));
     (executor as Any).workspace.path = tempDir;
     fs.writeFileSync(path.join(tempDir, "contract_negotiation_training.pptx"), "pptx-bytes");
 
@@ -6732,7 +6732,7 @@ relationship_memory:
         },
       },
     );
-    const tempDir = fs.mkdtempSync("/tmp/cowork-pptx-retry-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-pptx-retry-"));
     (executor as Any).workspace.path = tempDir;
     fs.writeFileSync(path.join(tempDir, "contract_negotiation_training.pptx"), "pptx-bytes");
 
@@ -6812,7 +6812,7 @@ relationship_memory:
       {},
     );
 
-    const tempDir = fs.mkdtempSync("/tmp/cowork-multi-write-");
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-multi-write-"));
     (executor as Any).workspace.path = tempDir;
     (executor as Any).toolRegistry.executeTool = vi.fn(async (name: string, input: Any) => {
       if (name === "write_file") {
@@ -7395,7 +7395,7 @@ relationship_memory:
     (executor as Any).webSearchMaxUsesPerTask = 5;
     (executor as Any).webSearchMaxUsesPerStep = 3;
 
-    const taskLimit = (executor as Any).getEffectiveWebSearchTaskLimit({ maxUses: 10 });
+    const taskLimit = (executor as Any).getEffectiveWebSearchTaskLimit();
     const stepLimit = (executor as Any).getEffectiveWebSearchStepLimit({ maxUses: 10 });
 
     expect(taskLimit).toBe(4);
@@ -10439,20 +10439,20 @@ describe("TaskExecutor step loop control", () => {
         executor.webSearchToolCallCount = 1;
         await sendFollowUp(executor, "Look up alpha and beta.");
         expect(runs(executor, "web_search")).toHaveLength(2);
+        // The total for the usage report still includes the earlier search.
         expect(executor.webSearchToolCallCount).toBe(3);
         expect(blocked(executor)).toEqual([]);
       });
 
-      it("refuses a search once the task has used its limit", async () => {
+      it("refuses a search once the message has used its task limit", async () => {
         const executor = createSearchingExecutor(
           [searches("alpha"), searches("beta"), textResponse("Alpha is out.")],
-          3,
+          1,
           3,
         );
-        executor.webSearchToolCallCount = 2;
         await sendFollowUp(executor, "Look up alpha and beta.");
         expect(runs(executor, "web_search")).toHaveLength(1);
-        expect(executor.webSearchToolCallCount).toBe(3);
+        expect(executor.webSearchToolCallCount).toBe(1);
         expect(blocked(executor)).toEqual([
           expect.objectContaining({
             tool: "web_search",
@@ -10463,11 +10463,14 @@ describe("TaskExecutor step loop control", () => {
         const refusal = JSON.parse(sentResults(executor).at(-1).content);
         expect(refusal).toMatchObject({
           reason: "web_search_budget_exhausted",
-          budget: { used: 3, limit: 3, remaining: 0 },
+          budget: { used: 1, limit: 1, remaining: 0 },
         });
       });
 
-      it("counts across follow-ups, and gives each its own per-step allowance", async () => {
+      it.each([
+        ["step", 8, 1],
+        ["task", 1, 8],
+      ])("gives each message a fresh %s allowance", async (scope, perTask, perStep) => {
         const executor = createSearchingExecutor(
           [
             searches("a"),
@@ -10477,11 +10480,11 @@ describe("TaskExecutor step loop control", () => {
             searches("d"),
             textResponse("Second answer."),
           ],
-          8,
-          1,
+          perTask,
+          perStep,
         );
         await sendFollowUp(executor, "Look up a and b.");
-        expect(blocked(executor)).toEqual([expect.objectContaining({ scope: "step" })]);
+        expect(blocked(executor)).toEqual([expect.objectContaining({ scope })]);
         await sendFollowUp(executor, "Look up c and d.");
         expect(runs(executor, "web_search").map(([, input]: Any[]) => input.query)).toEqual([
           "a",
@@ -10493,13 +10496,50 @@ describe("TaskExecutor step loop control", () => {
       it("holds when one reply asks for several searches at once", async () => {
         const executor = createSearchingExecutor(
           [searches("a", "b", "c"), textResponse("Only one was looked up.")],
-          2,
+          1,
           3,
         );
-        executor.webSearchToolCallCount = 1;
         await sendFollowUp(executor, "Look up a, b and c.");
         expect(runs(executor, "web_search")).toHaveLength(1);
         expect(blocked(executor)).toHaveLength(2);
+      });
+
+      it("compares the model's own maxUses with this message only", async () => {
+        const search = (query: string) => toolUseResponse("web_search", { query, maxUses: 1 });
+        const executor = createSearchingExecutor(
+          [search("a"), search("b"), textResponse("Only a was looked up.")],
+          25,
+          8,
+        );
+        executor.webSearchToolCallCount = 5;
+        await sendFollowUp(executor, "Look up a and b.");
+        expect(runs(executor, "web_search")).toHaveLength(1);
+        expect(blocked(executor)).toEqual([expect.objectContaining({ scope: "step" })]);
+      });
+
+      it.each([
+        ["opens a page an earlier message named", "https://example.com/article", 1],
+        ["refuses another page on that site", "https://example.com/other", 0],
+      ])("in cached mode, %s", async (_rule, url, fetches) => {
+        const executor = createSearchingExecutor(
+          [toolUseResponse("web_fetch", { url }), textResponse("Here is the answer.")],
+          8,
+          3,
+        );
+        executor.webSearchMode = "cached";
+        executor.daemon.getTaskEvents = vi.fn((_id: string, options?: { types?: string[] }) =>
+          options?.types?.includes("user_message")
+            ? [
+                {
+                  type: "user_message",
+                  payload: { message: "Read https://example.com/article for me." },
+                },
+              ]
+            : [],
+        );
+        await sendFollowUp(executor, "Check the second section again.");
+        expect(runs(executor, "web_fetch")).toHaveLength(fetches);
+        expect(blocked(executor)).toHaveLength(1 - fetches);
       });
 
       it.each([
@@ -13897,5 +13937,59 @@ describe("a step that needs the result of a sub-agent it started", () => {
     expect(JSON.stringify(executor.conversationHistory)).toContain("no longer waits for it");
     expect(step.status).toBe("failed");
     expect(String(step.error)).toContain("gpu_preview");
+  });
+});
+
+describe("a step that starts a session for its work", () => {
+  const handOver = "Open a new session that writes the comparison table to venues.md";
+  const run = async (
+    result: Record<string, Any>,
+    description = handOver,
+    prompt = "Open a new session and write a comparison table to venues.md.",
+  ) => {
+    const executor = createExecutorWithStubs(
+      [
+        toolUseResponse("start_session", { title: "Venues", task: "Write the table to venues.md" }),
+        textResponse("I started a session that writes the table."),
+      ],
+      { start_session: result },
+    );
+    executor.task.prompt = prompt;
+    executor.getAvailableTools = vi.fn().mockReturnValue([
+      { name: "start_session", description: "", input_schema: { type: "object", properties: {} } },
+      { name: "write_file", description: "", input_schema: { type: "object", properties: {} } },
+    ]);
+    const step: Any = { id: "1", description, status: "pending" };
+    executor.plan = { description: "Plan", steps: [step] };
+    expect(executor.resolveStepExecutionContract(step).requiresMutation).toBe(true);
+    await executor.executeStep(step);
+    return { executor, step };
+  };
+
+  it("is done without writing the file here", async () => {
+    const { executor, step } = await run({ success: true, started: true, session_id: "child-1" });
+    expect(step).toMatchObject({ status: "completed", startedSessionId: "child-1" });
+    expect(executor.buildCompletionContract()).toMatchObject({
+      requiresArtifactEvidence: false,
+      requiredArtifactExtensions: [],
+    });
+  });
+
+  it("still owes a file that the new session was not told about", async () => {
+    const work = "Create report.md here and open a new session to write venues.md";
+    const { executor, step } = await run(
+      { success: true, started: true, session_id: "child-1" },
+      work,
+      work,
+    );
+    expect(step).toMatchObject({ status: "failed", startedSessionId: "child-1" });
+    expect(executor.buildCompletionContract().requiresArtifactEvidence).toBe(true);
+  });
+
+  it("still owes the file when no session was started", async () => {
+    const { executor, step } = await run({ success: true, started: false, note: "Not allowed" });
+    expect(step.status).toBe("failed");
+    expect(step.startedSessionId).toBeUndefined();
+    expect(executor.buildCompletionContract().requiresArtifactEvidence).toBe(true);
   });
 });

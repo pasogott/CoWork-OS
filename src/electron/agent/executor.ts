@@ -656,6 +656,12 @@ import { createTimelineEmitter } from "./timeline-emitter";
 import { FinishHookGate } from "./executor-finish-hooks";
 import { LifecycleMutex } from "./executor-lifecycle-mutex";
 import {
+  handedOverOutputs,
+  startedSessionId,
+  stepContractAfterHandOver,
+  withoutHandedOverWork,
+} from "./executor-child-sessions";
+import {
   keepsSubAgentTools,
   requestsSubAgents,
   stepStartsSubAgents,
@@ -712,6 +718,8 @@ import { userTypedWords } from "./user-typed-words";
 import { buildWorkspaceRequest } from "../../shared/build-task";
 import { listAttachedFilePaths } from "./runtime/composer-draft-sent-check";
 import { isTaskPromptFromUser } from "./task-prompt-provenance";
+import { isThirdPartyGatewayTask } from "../gateway/gateway-sender-identity";
+import { canStartSessions } from "../child-sessions/ChildSessionService";
 
 const DEFAULT_FAILOVER_PRIMARY_RETRY_COOLDOWN_MS = 60_000;
 const VALID_LLM_PROVIDER_TYPES = new Set<string>(LLM_PROVIDER_TYPES as readonly string[]);
@@ -4221,6 +4229,7 @@ export class TaskExecutor {
       assistantText,
       verifiedArtifactPaths,
       missingOutputs: outputs.missing(),
+      lastRequestRefused: result.lastRequestRefused,
     });
     if (result.stopReason === "refusal") {
       this.recordProviderStop({
@@ -7159,6 +7168,8 @@ ${transcript}
   private iterationCount: number = 0;
   private totalToolCallCount = 0;
   private webSearchToolCallCount = 0;
+  /** `webSearchToolCallCount` when the current message arrived: each message gets a full allowance. */
+  private webSearchCallsBeforeTurn = 0;
   private duplicatesBlockedCount = 0;
   private rateLimitBlockedCount = 0;
   private readonly webSearchMode: WebSearchMode;
@@ -7408,6 +7419,7 @@ ${transcript}
     registry.setBotWorksOnSource(() => this.resolveBotWorksOn());
     registry.setExecutionModeSource(() => this.getEffectiveExecutionMode());
     registry.setMentionedSessionSource(() => this.mentionedSessionIds);
+    registry.setPersonRequestSource(() => this.currentPersonRequest());
     registry.setWebSearchDomainPolicy({
       allowedDomains: this.webSearchAllowedDomains,
       blockedDomains: this.webSearchBlockedDomains,
@@ -11209,14 +11221,11 @@ ${transcript}
     return candidate > 0 ? candidate : null;
   }
 
-  private getEffectiveWebSearchTaskLimit(input: Any): number {
+  /** The model's own `maxUses` caps the step, not the task: it cannot know what earlier steps used. */
+  private getEffectiveWebSearchTaskLimit(): number {
     let limit = this.webSearchMaxUsesPerTask;
     if (this.budgetContractsEnabled) {
       limit = Math.min(limit, this.budgetContract.maxWebSearchCalls);
-    }
-    const requestedMaxUses = this.resolveRequestedWebSearchMaxUses(input);
-    if (requestedMaxUses) {
-      limit = Math.min(limit, requestedMaxUses);
     }
     return Math.max(1, limit);
   }
@@ -11235,7 +11244,8 @@ ${transcript}
     stepUsed: number,
     reserved = 0,
   ): WebSearchBudgetCheck {
-    const taskWebSearchCallCount = this.webSearchToolCallCount + reserved;
+    const taskWebSearchCallCount =
+      this.webSearchToolCallCount - (this.webSearchCallsBeforeTurn || 0) + reserved;
     const stepWebSearchCallCount = stepUsed + reserved;
     if (this.webSearchMode === "disabled") {
       return {
@@ -11253,7 +11263,7 @@ ${transcript}
       };
     }
 
-    const taskLimit = this.getEffectiveWebSearchTaskLimit(input);
+    const taskLimit = this.getEffectiveWebSearchTaskLimit();
     const stepLimit = this.getEffectiveWebSearchStepLimit(input);
     const taskRemaining = Math.max(0, taskLimit - taskWebSearchCallCount);
     const stepRemaining = Math.max(0, stepLimit - stepWebSearchCallCount);
@@ -11326,6 +11336,19 @@ ${transcript}
       .toLowerCase();
   }
 
+  private getEarlierUserMessageText(): string {
+    try {
+      return this.daemon
+        .getTaskEvents(this.task.id, { types: ["user_message"] })
+        .map((event) => String(event.payload?.message || ""))
+        .join("\n")
+        .toLowerCase();
+    } catch (error) {
+      logger.warn(`${this.logTag} Could not read earlier messages for the web_fetch check:`, error);
+      return "";
+    }
+  }
+
   private normalizeUrlForCorpusMatch(url: string): string[] {
     const raw = String(url || "")
       .trim()
@@ -11357,6 +11380,12 @@ ${transcript}
     const corpus = this.getWebFetchRequestCorpus();
     const urlVariants = this.normalizeUrlForCorpusMatch(url);
     if (urlVariants.some((variant) => variant && corpus.includes(variant))) {
+      return { blocked: false };
+    }
+    // A page given earlier in the conversation stays open to the agent. Only the address counts
+    // here: the looser host match below would combine words from unrelated messages.
+    const earlierMessages = this.getEarlierUserMessageText();
+    if (urlVariants.some((variant) => variant && earlierMessages.includes(variant))) {
       return { blocked: false };
     }
 
@@ -15255,6 +15284,13 @@ ${transcript}
   }
 
   private resolveStepExecutionContract(step: PlanStep): StepExecutionContract {
+    const contract = this.resolveOwnStepContract(step);
+    return step.startedSessionId
+      ? stepContractAfterHandOver(contract, step, this.getContractPrompt())
+      : contract;
+  }
+
+  private resolveOwnStepContract(step: PlanStep): StepExecutionContract {
     const descriptionRaw = String(step.description || "");
     const description = descriptionRaw.toLowerCase();
     const requiredTools = this.getDeclaredRequiredTools(step);
@@ -17204,7 +17240,9 @@ ${transcript}
     if (activeGoal) contract.requiresVerificationEvidence = false;
     // An agent of a film's crew hands its work over in the channel; others and the person check it.
     if (this.toolRegistry?.hasFilmSeat?.()) contract.requiresVerificationEvidence = false;
-    return this.scopeCompletionContractToWorkerRole(contract);
+    return this.scopeCompletionContractToWorkerRole(
+      withoutHandedOverWork(contract, this.plan, this.getContractPrompt()),
+    );
   }
 
   /**
@@ -20986,6 +21024,15 @@ ${transcript}
             "",
           ]
         : []),
+      ...(canStartSessions(this.task)
+        ? [
+            "NEW SESSIONS (start_session):",
+            "- When the user asks to have work done in a new, separate or child session, chat or thread, call start_session, once per session they asked for. Never answer that you cannot open sessions, and do not do that work here as well.",
+            "- Look things up first only if the new session needs it. Put what it must know from this conversation in context: it sees nothing of it.",
+            "- If they did not ask for a separate session, do the work here.",
+            "",
+          ]
+        : []),
       "HONESTY & UNCERTAINTY:",
       "- State uncertainty explicitly when it matters.",
       "- Never fabricate tool outputs or claim a tool succeeded when it did not.",
@@ -22229,6 +22276,8 @@ ${transcript}
       // these only to the task the person talks to.
       "propose_task",
       "withdraw_task_proposal",
+      // The person can ask for another session in any step; the registry offers it only there.
+      "start_session",
       "list_directory",
       "glob",
       "grep",
@@ -22690,6 +22739,15 @@ ${transcript}
     // An empty string is intentional for an automated follow-up. It must not
     // revive a prior request or turn a teammate's report into an instruction.
     return this.lastUserTypedText ?? this.userAuthoredTaskText ?? "";
+  }
+
+  /** What the person typed or said for this turn; "" when something else started it. */
+  private currentPersonRequest(): string {
+    const typed = this.currentDelegationRequest();
+    if (typed || this.lastUserTypedText !== undefined) return typed;
+    const spoken =
+      this.task.promptProvenance === "user_spoken" && !isThirdPartyGatewayTask(this.task);
+    return spoken ? userTypedWords(this.getContractPrompt()).trim() : "";
   }
 
   private hasExplicitBotTeamDelegationRequest(): boolean {
@@ -37782,7 +37840,6 @@ Return ONLY a JSON object:
       let emptyResponseCount = 0;
       let stepFailed = false; // Track if step failed due to all tools being disabled/erroring
       let lastFailureReason = ""; // Track the reason for failure
-      const stepRequiresArtifactEvidence = stepContract.requiresArtifactEvidence;
       const requiredArtifactExtensions = this.getRequiredArtifactExtensionsForStep(
         stepContract,
         step,
@@ -40430,6 +40487,24 @@ Return ONLY a JSON object:
                           this.recordSubAgentReports(canonicalContentName, content.input, result);
                         }
                         if (toolSucceeded) {
+                          const newSessionId = startedSessionId(canonicalContentName, result);
+                          if (newSessionId) {
+                            const handedOver = handedOverOutputs(content.input);
+                            this.nativeOutputCheck?.outputs.handOver(handedOver);
+                            step.startedSessionId = newSessionId;
+                            step.handedOverOutputs = [
+                              ...(step.handedOverOutputs ?? []),
+                              ...handedOver,
+                            ];
+                            Object.assign(stepContract, this.resolveStepExecutionContract(step));
+                            requiredArtifactExtensions.splice(
+                              0,
+                              Infinity,
+                              ...requiredArtifactExtensions.filter((extension) =>
+                                stepContract.requiredExtensions.includes(extension),
+                              ),
+                            );
+                          }
                           this.toolFailureTracker.recordSuccess(content.name, content.input);
                           this.recordToolUsage(content.name);
                           if (content.name === "Skill") {
@@ -42306,7 +42381,7 @@ Return ONLY a JSON object:
         });
       }
 
-      if (!stepFailed && stepRequiresArtifactEvidence) {
+      if (!stepFailed && stepContract.requiresArtifactEvidence) {
         const artifactContractMode = this.resolveStepArtifactContractMode(step);
         const artifactMissing =
           artifactContractMode === "artifact_write_required"
@@ -45516,6 +45591,7 @@ Return ONLY a JSON object:
     // as "use write_file exactly once" must survive the user's reply.
     if (!recoveredFromTurnLimit && !shouldResumeAfterFollowup) {
       this.turnSuccessfulToolUsageCounts.clear();
+      this.webSearchCallsBeforeTurn = this.webSearchToolCallCount;
       this.finishHookGate?.startTurn(this.toolRegistry);
     } else if (shouldResumeAfterFollowup) {
       this.finishHookGate?.continueTurn();
@@ -47516,6 +47592,9 @@ Return ONLY a JSON object:
                             workbookSort.attemptedWrite = true;
                           }
                           this.taskHadAnyToolSuccess = true;
+                          if (startedSessionId(content.name, result)) {
+                            outputEvidence.handOver(handedOverOutputs(content.input));
+                          }
                           this.recordToolUsage(content.name);
                           if (content.name === "Skill") {
                             this.consumeResolvedSkillInvocationResult(

@@ -256,6 +256,7 @@ import { useKeptCurrentFiles } from "../../hooks/useKeptCurrentFiles";
 import { ErrorDiagnosisStrip } from "../ErrorDiagnosis/ErrorDiagnosisStrip";
 import { UsageLimitCard } from "../UsageLimit/UsageLimitCard";
 import { takesUnattendedTurns } from "../../../shared/automated-task-detection";
+import { startedFromOf } from "../../../shared/child-sessions";
 import { choseAnotherModel } from "../../../shared/usage-limit-wait";
 import { SnoozeMenuItems } from "../sidebar/SnoozeMenuItems";
 import { withAttentionOverlay } from "../../utils/sidebar-session-state";
@@ -449,7 +450,7 @@ import {
   type DraftProgram,
 } from "../../../shared/draft-model";
 import {
-  allowsConnectedAgent,
+  connectedAgentAccessFor,
   connectedAgentAccessMessage,
   isPersonalRuntime,
 } from "../../../shared/connected-agents";
@@ -634,6 +635,7 @@ const SkillParameterModal = preloadableLazy(() =>
 
 import { useTaskProposals } from "../../hooks/useTaskProposals";
 import { SuggestedTasksContext, type SuggestedTasksContextValue } from "./suggested-tasks-context";
+import { ChildSessionOpening } from "./ChildSessionOpening";
 import { FIRST_TURN_KEY } from "../../../shared/turn-changes";
 import { openingRerunBlock, rerunVersion } from "../../../shared/message-rerun";
 import {
@@ -1716,6 +1718,7 @@ function MainContentComponent({
   const runningAgentName =
     agentSessions.running && !remoteSession ? agentSessions.running.name || "The agent" : null;
   const agentName = task ? runningAgentName : agentChosen?.name;
+  const agentProgram = task ? agentSessions.runningProgram : agentChosen?.program;
   const claudeCodeChoice =
     claudeCodeProblem === undefined
       ? undefined
@@ -2259,7 +2262,7 @@ function MainContentComponent({
     claudeCodeChosen || runsClaudeCode
       ? describeClaudeCodeAccess(profile)
       : agentName
-        ? describeAgentAccess(agentName, profile)
+        ? describeAgentAccess(agentName, profile, agentProgram)
         : getAccessProfilePresentation(profile, approvalPromptsEnabled).description;
   const profileConstraintNotice = useMemo(() => {
     const notices: string[] = [];
@@ -5539,9 +5542,9 @@ function MainContentComponent({
         (claudeCodeState?.noticeChanged && CLAUDE_CODE_NOTICE_CHANGED_MESSAGE) ||
         describeClaudeCodeDraftProblem({ access: selectedAccessProfile, ...agentDraft })
       : agentName
-        ? allowsConnectedAgent(selectedAccessProfile)
+        ? connectedAgentAccessFor(selectedAccessProfile, agentProgram)
           ? describeUnsupportedDraft(agentName, agentDraft)
-          : connectedAgentAccessMessage(agentName)
+          : connectedAgentAccessMessage(agentName, agentProgram)
         : null;
   const launchProblem =
     claudeCodeDraftProblem ??
@@ -8462,6 +8465,50 @@ function MainContentComponent({
       promptAttachmentNames,
       initialPromptAttachmentMetadata,
     );
+    const actions = (
+      <div className="message-actions">
+        {task?.id && (
+          <TurnBookmarkButton
+            active={sessionTurnBookmarks.isBookmarked(INITIAL_PROMPT_TURN_ID)}
+            onToggle={() =>
+              sessionTurnBookmarks.toggle(INITIAL_PROMPT_TURN_ID, cleanedDisplayPrompt)
+            }
+          />
+        )}
+        {openingEditable && (
+          <MessageEditButton messageId={FIRST_TURN_KEY} text={cleanedDisplayPrompt} />
+        )}
+        <MessageCopyButton text={cleanedDisplayPrompt} />
+      </div>
+    );
+    const startedFrom = startedFromOf(task);
+    if (task && startedFrom) {
+      return (
+        <div
+          className="chat-message"
+          data-session-find-root={SESSION_FIND_PROMPT_KEY}
+          ref={messageMenuRef({
+            markdown: cleanedDisplayPrompt,
+            bookmarkId: INITIAL_PROMPT_TURN_ID,
+            assistant: false,
+          })}
+        >
+          <EditableMessage messageId={FIRST_TURN_KEY} text={cleanedDisplayPrompt}>
+            <ChildSessionOpening
+              key={task.id}
+              startedFrom={startedFrom}
+              title={task.title}
+              prompt={cleanedDisplayPrompt}
+              actions={actions}
+              renderText={(text) => (
+                <UserMessageText text={text} markdownComponents={markdownComponents} />
+              )}
+              onOpenTask={onSelectTask ? (taskId) => onSelectTask(taskId) : undefined}
+            />
+          </EditableMessage>
+        </div>
+      );
+    }
     return (
       <div
         className="chat-message user-message"
@@ -8478,24 +8525,7 @@ function MainContentComponent({
           onOpenViewer={setViewerFilePath}
         />
         <EditableMessage messageId={FIRST_TURN_KEY} text={cleanedDisplayPrompt}>
-          <CollapsibleUserBubble
-            actions={
-              <div className="message-actions">
-                {task?.id && (
-                  <TurnBookmarkButton
-                    active={sessionTurnBookmarks.isBookmarked(INITIAL_PROMPT_TURN_ID)}
-                    onToggle={() =>
-                      sessionTurnBookmarks.toggle(INITIAL_PROMPT_TURN_ID, cleanedDisplayPrompt)
-                    }
-                  />
-                )}
-                {openingEditable && (
-                  <MessageEditButton messageId={FIRST_TURN_KEY} text={cleanedDisplayPrompt} />
-                )}
-                <MessageCopyButton text={cleanedDisplayPrompt} />
-              </div>
-            }
-          >
+          <CollapsibleUserBubble actions={actions}>
             <HandoffOpening key={task?.id} taskId={task?.id} message={cleanedDisplayPrompt}>
               <UserMessageText
                 text={cleanedDisplayPrompt}
@@ -8542,6 +8572,9 @@ function MainContentComponent({
     promptAttachmentNames,
     setViewerFilePath,
     task?.agentConfig?.integrationMentions,
+    task?.agentConfig?.startedFrom,
+    task?.title,
+    onSelectTask,
     trimmedPrompt,
     workspace?.path,
   ]);

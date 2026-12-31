@@ -149,6 +149,10 @@ export class MCPServerConnection extends EventEmitter {
   private maxReconnectAttempts: number;
   private reconnectDelayMs: number;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The connection was lost and is being restored: an attempt is waiting or under way. */
+  private recovering = false;
+  /** Bumped by every attempt and disconnect, so an attempt can tell that it was overtaken. */
+  private connectGeneration = 0;
   private connectedAt: number | null = null;
   private intentionalDisconnect = false;
   private subscribedResourceUris = new Set<string>();
@@ -391,13 +395,33 @@ export class MCPServerConnection extends EventEmitter {
     }
   }
 
+  /** Whether a lost connection is still being restored. */
+  isRecovering(): boolean {
+    return this.recovering;
+  }
+
   /**
-   * Connect to the MCP server
+   * Connect to the MCP server. A failure is final: only a connection that was established and
+   * then lost is retried.
    */
   async connect(): Promise<void> {
     if (this.status === "connected" || this.status === "connecting") {
       return;
     }
+
+    this.cancelReconnect();
+    this.reconnectAttempts = 0;
+    await this.establish();
+  }
+
+  /** One attempt to connect. While recovering, a failure schedules the next one. */
+  private async establish(): Promise<void> {
+    const generation = ++this.connectGeneration;
+    const overtaken = () => generation !== this.connectGeneration;
+    const assertCurrent = () => {
+      if (overtaken()) throw new Error("Connection attempt was cancelled");
+    };
+    let transport: MCPTransport | null = null;
 
     // Reset intentional disconnect flag for new connection
     this.intentionalDisconnect = false;
@@ -406,34 +430,56 @@ export class MCPServerConnection extends EventEmitter {
     try {
       // Vault references in env and headers are read here, for this connection only.
       const readReviewRoute = mcpReadReviewRoute(this.config);
-      this.transportConfig = await resolveMcpServerSecrets(this.config);
+      const transportConfig = await resolveMcpServerSecrets(this.config);
+      assertCurrent();
+      this.transportConfig = transportConfig;
       // Create transport based on config
-      this.transport = this.createTransport();
+      transport = this.createTransport();
+      this.transport = transport;
 
       // Set up transport handlers
       this.setupTransportHandlers();
 
       // Connect transport
-      await this.transport.connect();
+      await transport.connect();
+      assertCurrent();
 
       // Perform MCP handshake
       await this.initialize();
+      assertCurrent();
 
       // Discover capabilities
       await this.discoverCapabilities();
+      assertCurrent();
 
       // Mark as connected
       this.connectedReadReviewRoute = readReviewRoute;
       this.connectedAt = Date.now();
       this.reconnectAttempts = 0;
+      this.recovering = false;
       this.setStatus("connected");
 
       logger.debug(`Connected to ${this.config.name}`);
     } catch (error: Any) {
+      if (overtaken()) {
+        // Whoever overtook this attempt owns the status; only its transport is left to close.
+        await transport?.disconnect().catch(() => {});
+        throw error;
+      }
       logger.error(`Failed to connect to ${this.config.name}:`, error);
-      this.setStatus("error", error.message);
-      await this.transport?.disconnect().catch(() => {});
-      await this.cleanup();
+      const failed = this.transport;
+      void this.cleanup();
+      if (
+        this.recovering &&
+        this.reconnectAttempts < this.maxReconnectAttempts &&
+        !isLikelyIntegrationAuthError(error)
+      ) {
+        this.scheduleReconnect();
+      } else {
+        this.recovering = false;
+        this.setStatus("error", error.message);
+      }
+      await failed?.disconnect().catch(() => {});
       throw error;
     }
   }
@@ -444,6 +490,7 @@ export class MCPServerConnection extends EventEmitter {
   async disconnect(): Promise<void> {
     // Mark as intentional to prevent reconnection attempts
     this.intentionalDisconnect = true;
+    this.connectGeneration++;
     this.cancelReconnect();
 
     if (this.transport) {
@@ -783,6 +830,8 @@ export class MCPServerConnection extends EventEmitter {
         legacyOnlyServers.add(legacyKey);
         logger.info(`${this.config.name} closed on MCP discovery; reconnecting with initialize.`);
         await this.transport.disconnect().catch(() => {});
+        // Disconnected meanwhile: don't start the server again.
+        if (this.intentionalDisconnect) throw new Error("Connection attempt was cancelled");
         this.transport = this.createTransport();
         this.setupTransportHandlers();
         await this.transport.connect();
@@ -1038,12 +1087,26 @@ export class MCPServerConnection extends EventEmitter {
     if (!this.transport || this.status !== "connected") return;
 
     try {
-      const result = await this.transport!.sendRequest(MCP_METHODS.TOOLS_LIST);
-      this.setTools(result.tools || []);
-      this.emit("tools_changed", this.exposedTools);
+      await this.requestTools();
     } catch (error) {
       logger.warn("Failed to refresh tools:", error);
     }
+  }
+
+  /** Whether the server still answers, asked with something it said it offers. Throws if not. */
+  async checkAnswers(): Promise<void> {
+    if (!this.transport || this.status !== "connected") throw new Error("Not connected");
+    const offers = this.serverInfo?.capabilities;
+    if (offers?.tools) await this.requestTools();
+    else if (offers?.resources) await this.transport.sendRequest(MCP_METHODS.RESOURCES_LIST);
+    else if (offers?.prompts) await this.transport.sendRequest(MCP_METHODS.PROMPTS_LIST);
+  }
+
+  private async requestTools(): Promise<void> {
+    if (!this.transport) throw new Error("Not connected");
+    const result = await this.transport.sendRequest(MCP_METHODS.TOOLS_LIST);
+    this.setTools(result.tools || []);
+    this.emit("tools_changed", this.exposedTools);
   }
 
   /**
@@ -1101,6 +1164,7 @@ export class MCPServerConnection extends EventEmitter {
   private scheduleReconnect(): void {
     if (this.reconnectTimer) return;
 
+    this.recovering = true;
     this.reconnectAttempts++;
     const delay = this.calculateReconnectDelay();
 
@@ -1113,10 +1177,9 @@ export class MCPServerConnection extends EventEmitter {
       this.reconnectTimer = null;
 
       try {
-        await this.connect();
-      } catch (error) {
-        logger.error("Reconnect failed:", error);
-        // connect() will handle further reconnection attempts
+        await this.establish();
+      } catch {
+        // establish() logged it and scheduled the next attempt, or ended in error.
       }
     }, delay);
   }
@@ -1137,6 +1200,7 @@ export class MCPServerConnection extends EventEmitter {
    * Cancel any pending reconnection
    */
   private cancelReconnect(): void {
+    this.recovering = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

@@ -309,6 +309,16 @@ export class MCPClientManager extends EventEmitter {
 
     logger.debug(`Connecting to server: ${config.name}`);
 
+    // The new connection takes over from one that is still trying to recover, which would
+    // otherwise go on retrying and could connect a second time.
+    const recovering = this.connections.get(serverId);
+    if (recovering?.isRecovering()) {
+      this.connections.delete(serverId);
+      void recovering
+        .disconnect()
+        .catch((error) => logger.debug(`Error stopping the reconnect of ${serverId}:`, error));
+    }
+
     // Get settings for reconnection config
     const settings = MCPSettingsManager.loadSettings();
 
@@ -789,10 +799,20 @@ export class MCPClientManager extends EventEmitter {
     serverId: string,
   ): Promise<{ success: boolean; error?: string; tools?: number; blockedByPolicy?: boolean }> {
     try {
-      await this.connectServer(serverId);
+      // A connection that is in use is asked for an answer and stays; sessions may need it.
+      const existing = this.connections.get(serverId);
+      const before = existing?.getStatus().status;
+      if (before === "connected") {
+        this.assertServerNotBlocked(serverId);
+        await existing!.checkAnswers();
+      } else {
+        await this.connectServer(serverId);
+      }
       const status = this.getServerStatus(serverId);
       const toolCount = status?.tools.length || 0;
-      await this.disconnectServer(serverId);
+      if (!before || before === "disconnected" || before === "error") {
+        await this.disconnectServer(serverId);
+      }
 
       return { success: true, tools: toolCount };
     } catch (error: Any) {
@@ -813,6 +833,8 @@ export class MCPClientManager extends EventEmitter {
    */
   private setupConnectionHandlers(serverId: string, connection: MCPServerConnection): void {
     connection.on("status_changed", (status, error) => {
+      // A connection that was replaced no longer speaks for the server.
+      if (this.connections.get(serverId) !== connection) return;
       logger.debug(`Server ${serverId} status: ${status}`, error || "");
 
       // Update settings with last error
@@ -853,6 +875,7 @@ export class MCPClientManager extends EventEmitter {
     });
 
     connection.on("tools_changed", (tools) => {
+      if (this.connections.get(serverId) !== connection) return;
       logger.debug(`Server ${serverId} tools changed: ${tools.length} tools`);
 
       // Update settings with tools

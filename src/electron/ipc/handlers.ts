@@ -753,7 +753,7 @@ import { setupSecondOpinionHandlers } from "./second-opinion-handlers";
 import { setupAgentHandoffHandlers } from "./agent-handoff-handlers";
 import { setupOutsideChatHandlers } from "./outside-chat-handlers";
 import { findWorkspaceOf, OutsideChats } from "../outside-chats/OutsideChats";
-import { assertAgentAccess, startsWithFullAccess } from "../outside-chats/agent-access";
+import { assertAgentAccess, startsWithAccessFor } from "../outside-chats/agent-access";
 import { isProtectedWorkspaceRoot } from "../utils/workspace-roots";
 import { setupMessageRerunHandlers } from "./message-rerun-handlers";
 import { setupWorktreeHandlers } from "./worktree-handlers";
@@ -11632,7 +11632,7 @@ export async function setupIpcHandlers(
       agents: () => ConnectedAgentsStore.list(),
       ownSessions: ownAgentSessions,
       getTask: async (taskId) => (await taskRepo.findById(taskId)) ?? undefined,
-      startsWithFullAccess,
+      startsWithAccessFor,
       assertAgentAccess,
       findWorkspace: async (folder) =>
         findWorkspaceOf(
@@ -11907,7 +11907,7 @@ export async function setupIpcHandlers(
     },
     getCronService: () => {
       // oxlint-disable-next-line typescript/no-require-imports
-      const { getCronService } = require("../cron");
+      const { getCronService } = require("../cron") as typeof import("../cron");
       return getCronService();
     },
     onSkillsInstalled: async () => {
@@ -12746,7 +12746,7 @@ function setupMCPHandlers(): void {
  */
 function setupCronHandlers(): void {
   // oxlint-disable-next-line typescript/no-require-imports
-  const { getCronService } = require("../cron");
+  const { getCronService } = require("../cron") as typeof import("../cron");
 
   // Get service status
   ipcMain.handle(IPC_CHANNELS.CRON_GET_STATUS, async () => {
@@ -12908,7 +12908,7 @@ function setupNotificationHandlers(): void {
     try {
       // Import lazily to avoid a startup dependency cycle with tray initialization.
       // oxlint-disable-next-line typescript/no-require-imports
-      const { trayManager } = require("../tray");
+      const { trayManager } = require("../tray") as typeof import("../tray");
       return trayManager.getSettings() as Pick<
         TraySettings,
         "showNotifications" | "notificationSound"
@@ -14793,7 +14793,7 @@ function setupLocalAIHandlers(): void {
     "/opt/homebrew/lib/python3.11/bin",
     "/opt/homebrew/lib/python3.12/bin",
     "/usr/local/bin",
-    `${process.env.HOME}/.local/bin`,
+    path.join(os.homedir(), ".local", "bin"),
   ].join(":");
   const hfEnv = {
     ...process.env,
