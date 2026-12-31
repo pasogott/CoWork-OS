@@ -7,7 +7,7 @@ import {
   isSubAgentStillRunning,
 } from "../../../shared/run-outcome";
 import { isEventWaitMessage } from "../../../shared/event-wait-message";
-import { failureReasonForDisplay } from "../../../shared/error-diagnosis";
+import { diagnoseError, failureReasonForDisplay } from "../../../shared/error-diagnosis";
 import { describeOutcomeFollowUp } from "../../../shared/run-outcome-presentation";
 import { groupCommandsByInsertIndex } from "./command-placement";
 import { SaveTaskAsSkillDialog } from "./SaveTaskAsSkillDialog";
@@ -286,7 +286,7 @@ import { SessionWindowMenuItem } from "../SessionWindowMenuItem";
 import { ownSessionId } from "../../state/session-windows-store";
 import { DiffDockButton } from "../BranchReview/dock-controls";
 import { openPhoneScreen, usePhoneScreenAvailable } from "../PhoneScreen/open-phone-screen";
-import { requestAgentHandoff } from "../AgentHandoff/open-handoff";
+import { programOfTask, requestAgentHandoff } from "../AgentHandoff/open-handoff";
 import { workspaceFilePath } from "../../../shared/keep-file-current";
 import { ContextMeter } from "./ContextMeter";
 import {
@@ -299,6 +299,7 @@ import { getLatestContextUsage } from "../../utils/context-usage";
 import { promptForText } from "../TextPromptDialog";
 import { isActiveTaskStatus, isIdleFork } from "../../../shared/task-status";
 import { ipcErrorMessage } from "../../utils/ipc-error-message";
+import { latestErrorFacts } from "../../utils/latest-error-facts";
 import {
   deriveCommandOutputSessions,
   deriveSharedTaskEventUiState,
@@ -8201,23 +8202,7 @@ function MainContentComponent({
   // Turns bookmarked in this session, listed in its "…" menu.
   const sessionTurnBookmarks = useTurnBookmarks(isBotConversation ? undefined : task?.id);
   // What the latest error was, for the plain-language diagnosis under a failed session.
-  const latestErrorFacts = useMemo(() => {
-    let payload: Record<string, unknown> = {};
-    for (let i = events.length - 1; i >= 0; i -= 1) {
-      const type = getEffectiveTaskEventType(events[i]);
-      if (type === "error" || type === "follow_up_failed") {
-        payload = (events[i].payload as Record<string, unknown>) ?? {};
-        break;
-      }
-    }
-    return {
-      message: String(payload.message ?? payload.error ?? task?.error ?? ""),
-      failureClass: payload.failureClass ?? task?.failureClass,
-      providerReason: payload.providerReason,
-      providerStatus: payload.providerStatus,
-      providerType: payload.providerType ?? task?.agentConfig?.providerType,
-    };
-  }, [events, task?.error, task?.failureClass, task?.agentConfig?.providerType]);
+  const errorFacts = useMemo(() => latestErrorFacts(task, events), [events, task]);
 
   // Pull requests this session opened, shown as chips beside the title.
   const sessionPullRequests = useTaskPullRequests(isBotConversation ? undefined : task?.id, events);
@@ -10114,6 +10099,17 @@ function MainContentComponent({
     remoteSession || isReplayMode || runsClaudeCode || runningAgentName
       ? undefined
       : () => searchSessionModels.current?.();
+  const canHandOff =
+    !isBotConversation &&
+    !remoteSession &&
+    !isBrowserHost &&
+    !task.parentTaskId &&
+    !task.agentConfig?.temporary;
+  // Leaving the person's own program is their choice, made in the review of what goes along.
+  const continueElsewhere =
+    canHandOff && (runsClaudeCode || runningAgentName)
+      ? () => requestAgentHandoff({ taskId: task.id, leaving: programOfTask(task.agentConfig) })
+      : undefined;
   const statusNotice = ((): TaskStatusNotice | undefined => {
     // A plan that is used up for now is a wait, not a failure.
     if (usageLimitWait && !isTaskWorking && !remoteSession && !isReplayMode && !needsReconcile) {
@@ -10126,11 +10122,13 @@ function MainContentComponent({
             askable={takesUnattendedTurns(task)}
             switchedTo={
               choseAnotherModel(task, usageLimitWait)
-                ? (availableModels.find((model) => model.key === selectedModel)?.displayName ??
+                ? ((runsClaudeCode ? "Claude Code" : runningAgentName) ??
+                  availableModels.find((model) => model.key === selectedModel)?.displayName ??
                   selectedModel)
                 : undefined
             }
             onChooseModel={chooseSessionModel}
+            onContinueWith={continueElsewhere}
           />
         ),
       };
@@ -10140,11 +10138,14 @@ function MainContentComponent({
         tone: "danger",
         message: (
           <ErrorDiagnosisStrip
-            facts={latestErrorFacts}
+            facts={errorFacts}
             taskId={task.id}
-            // Checking first matters more than the general advice in these two cases.
+            // Checking first matters more than the general advice in these two cases. A check that
+            // ran out of time has left no evidence to review, so its own advice stays.
             guidance={
-              needsReconcile || runOutcome.nextAction === "retry_verification"
+              needsReconcile ||
+              (runOutcome.nextAction === "retry_verification" &&
+                diagnoseError(errorFacts).category !== "check_timeout")
                 ? taskStatusStripModel.phaseLabel
                 : undefined
             }
@@ -10446,23 +10447,19 @@ function MainContentComponent({
                         onDone={() => setShowTaskHeaderMenu(false)}
                       />
                     )}
-                    {!isBotConversation &&
-                      !remoteSession &&
-                      !isBrowserHost &&
-                      !task.parentTaskId &&
-                      !task.agentConfig?.temporary && (
-                        <button
-                          type="button"
-                          className="main-header-task-menu-item"
-                          role="menuitem"
-                          onClick={() => {
-                            setShowTaskHeaderMenu(false);
-                            requestAgentHandoff({ taskId: task.id });
-                          }}
-                        >
-                          <GitFork size={17} aria-hidden="true" /> Continue with another agent
-                        </button>
-                      )}
+                    {canHandOff && (
+                      <button
+                        type="button"
+                        className="main-header-task-menu-item"
+                        role="menuitem"
+                        onClick={() => {
+                          setShowTaskHeaderMenu(false);
+                          requestAgentHandoff({ taskId: task.id });
+                        }}
+                      >
+                        <GitFork size={17} aria-hidden="true" /> Continue with another agent
+                      </button>
+                    )}
                     {isBotConversation ? (
                       <>
                         <button

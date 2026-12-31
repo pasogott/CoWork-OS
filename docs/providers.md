@@ -195,6 +195,7 @@ keys and messaging channel tokens, still need the key itself.
 | bf16.ai                       | API key in Settings                            | Provider billing                                                        |
 | Cheaper Inference             | API key in Settings                            | Provider billing                                                        |
 | Scrokroad                     | API key in Settings                            | Provider billing                                                        |
+| Nodecode                      | API key in Settings                            | Provider billing                                                        |
 | Kimi Code                     | API key in Settings                            | Provider billing                                                        |
 | Kimi Coding                   | API key in Settings                            | Provider billing                                                        |
 | OpenAI-Compatible (Custom)    | API key + base URL in Settings                 | Provider billing                                                        |
@@ -237,7 +238,7 @@ Without a fallback, a session that reaches its plan's usage limit stops at once 
 
 It is off until you ask for it in a session. To do it for all of them, turn on **Settings > AI & Models > Continue sessions after a usage limit resets**; it applies when the provider states a time. The session waits its turn when several are due, stops trying after three refusals in a row, and isn't started if CoWork opens more than 12 hours after the chosen time: you get a notification instead. Access settings and approvals stay as they are, so a request for your approval still waits for you.
 
-A session in Claude Code, or in an agent you added, runs only on messages you send yourself. There the card offers **Remind me when it resets** instead. An account that is out of credits has no reset to wait for, and CoWork says to check billing.
+A session in Claude Code, or in an agent you added, runs only on messages you send yourself. There the card offers **Remind me when it resets** instead, and **Continue with…**. That opens a review where you choose another agent or model, see what goes along and approve it. It creates a new session, keeps the original, and sends nothing until you send a message. CoWork never switches by itself. For an added agent the card appears only when the agent's error says that a usage limit was reached. An account that is out of credits has no reset to wait for, and CoWork says to check billing.
 
 ---
 
@@ -908,6 +909,7 @@ Configure these in **Settings** > **AI & Models** > **Model Access** by entering
 | bf16.ai                       | API key in Settings                 |
 | Cheaper Inference             | API key in Settings                 |
 | Scrokroad                     | API key in Settings                 |
+| Nodecode                      | API key in Settings                 |
 | Kimi Code                     | API key in Settings                 |
 | OpenAI-Compatible (Custom)    | API key + base URL in Settings      |
 | Anthropic-Compatible (Custom) | API key + base URL in Settings      |
