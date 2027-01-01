@@ -4,8 +4,6 @@ import type { PersonalityId, PersonaId, EmojiUsage, PersonalityQuirks } from "..
  * Message keys used throughout the app
  */
 export type MessageKey =
-  | "welcome"
-  | "welcomeSubtitle"
   | "placeholder"
   | "placeholderActive"
   | "taskStart"
@@ -21,8 +19,7 @@ export type MessageKey =
   | "verifying"
   | "verifyPassed"
   | "verifyFailed"
-  | "retrying"
-  | "disclaimer";
+  | "retrying";
 
 /**
  * Context for generating personalized messages
@@ -88,16 +85,11 @@ export type UiCopyKey =
   | "mcHeartbeatFound"
   | "taskBoardEmptyTitle"
   | "taskBoardEmptyHint"
-  | "rightProgressTitle"
-  | "rightProgressEmptyHint"
   | "rightQueueTitle"
   | "rightQueueActiveLabel"
   | "rightQueueNextLabel"
-  | "rightFilesTitle"
   | "rightFilesEmptyHint"
-  | "rightContextTitle"
   | "rightContextEmptyHint"
-  | "rightFooterText"
   | "workingStateLoading"
   | "workingStateTitle"
   | "workingStateEdit"
@@ -204,16 +196,11 @@ const UI_COPY: Record<UiCopyKey, string> = {
   mcHeartbeatFound: "found {mentions} mentions, {tasks} tasks",
   taskBoardEmptyTitle: "No tasks",
   taskBoardEmptyHint: "Drag tasks here",
-  rightProgressTitle: "OUR PROGRESS",
-  rightProgressEmptyHint: "# standing by...",
   rightQueueTitle: "LINEUP",
   rightQueueActiveLabel: "# active:",
   rightQueueNextLabel: "# next up:",
-  rightFilesTitle: "FILES",
   rightFilesEmptyHint: "# no file changes yet",
-  rightContextTitle: "CONTEXT",
   rightContextEmptyHint: "# no context loaded",
-  rightFooterText: "local execution only",
   workingStateLoading: "Loading working state...",
   workingStateTitle: "Working State",
   workingStateEdit: "Edit",
@@ -232,7 +219,8 @@ const UI_COPY: Record<UiCopyKey, string> = {
   workingStateHistoryDeleteConfirm: "Delete this history entry?",
   workingStateHistoryFilesLabel: "Files:",
   mcpEmptyTitle: "No MCP servers configured.",
-  mcpEmptyHint: 'Click "Add Server" to connect to an MCP server and extend CoWork\'s capabilities.',
+  mcpEmptyHint:
+    'Click "Add Server" to connect to an MCP server and extend CoWork OS\'s capabilities.',
   scheduledNoWorkspaces: "No workspaces available",
   taskBoardLoading: "Loading task board...",
   taskBoardTitle: "Task Board",
@@ -314,10 +302,8 @@ const PERSONA_UI_OVERRIDES: Partial<Record<PersonaId, Partial<Record<UiCopyKey, 
     mcHeartbeatFound: "I found {mentions} mentions, {tasks} tasks",
     taskBoardEmptyTitle: "No tasks yet",
     taskBoardEmptyHint: "Drag tasks here when you are ready",
-    rightProgressEmptyHint: "# here when you are ready",
     rightFilesEmptyHint: "# nothing changed yet",
     rightContextEmptyHint: "# waiting for context",
-    rightFooterText: "local work only",
     workingStateLoading: "Getting working state...",
     workingStateTitle: "Working State",
     workingStateEdit: "Edit",
@@ -337,7 +323,7 @@ const PERSONA_UI_OVERRIDES: Partial<Record<PersonaId, Partial<Record<UiCopyKey, 
     workingStateHistoryFilesLabel: "Files:",
     mcpEmptyTitle: "No MCP servers configured.",
     mcpEmptyHint:
-      'Click "Add Server" to connect to an MCP server and extend CoWork\'s capabilities.',
+      'Click "Add Server" to connect to an MCP server and extend CoWork OS\'s capabilities.',
     scheduledNoWorkspaces: "No workspaces available",
     taskBoardLoading: "Getting the board ready...",
     taskBoardTitle: "Task board",
@@ -401,8 +387,6 @@ export function getUiCopy(
 
 const PERSONA_MESSAGE_OVERRIDES: Partial<Record<PersonaId, Partial<Record<MessageKey, string>>>> = {
   companion: {
-    welcome: "{agentName} here{userGreeting}. I'm with you.",
-    welcomeSubtitle: "Tell me what you want to make or solve.",
     placeholder: "What's on your mind?",
     placeholderActive: "Add context or steer the work?",
     taskStart: "Okay. I'm starting.",
@@ -419,16 +403,7 @@ const PERSONA_MESSAGE_OVERRIDES: Partial<Record<PersonaId, Partial<Record<Messag
     verifyPassed: "Looks good.",
     verifyFailed: "Not quite right yet.",
     retrying: "Trying again (attempt {n}).",
-    disclaimer: "CoWork OS can make mistakes. Please check anything important.",
   },
-};
-
-const PERSONA_PLACEHOLDERS: Partial<Record<PersonaId, string[]>> = {
-  companion: [
-    "What's on your mind?",
-    "Tell me what you want to make.",
-    "How can we move this forward?",
-  ],
 };
 
 /**
@@ -436,8 +411,6 @@ const PERSONA_PLACEHOLDERS: Partial<Record<PersonaId, string[]>> = {
  */
 const MESSAGES: Record<PersonalityId, Record<MessageKey, string>> = {
   professional: {
-    welcome: "{agentName} ready{userGreeting}.",
-    welcomeSubtitle: "How can I assist you today?",
     placeholder: "What can I help with?",
     placeholderActive: "Add context or steer the work?",
     taskStart: "Beginning task.",
@@ -454,11 +427,8 @@ const MESSAGES: Record<PersonalityId, Record<MessageKey, string>> = {
     verifyPassed: "Verification passed.",
     verifyFailed: "Verification failed.",
     retrying: "Retrying (attempt {n}).",
-    disclaimer: "CoWork OS can make mistakes. Please verify important information.",
   },
   friendly: {
-    welcome: "Hey{userGreeting}! {agentName} here.",
-    welcomeSubtitle: "What should we work on?",
     placeholder: "What's up?",
     placeholderActive: "Add context or steer the work?",
     taskStart: "Let's do this!",
@@ -475,11 +445,8 @@ const MESSAGES: Record<PersonalityId, Record<MessageKey, string>> = {
     verifyPassed: "Looks good!",
     verifyFailed: "Not quite right.",
     retrying: "Trying again (#{n}).",
-    disclaimer: "{agentName} can make mistakes. Double-check anything important!",
   },
   concise: {
-    welcome: "{agentName} ready{userGreeting}.",
-    welcomeSubtitle: "Ready.",
     placeholder: "Task?",
     placeholderActive: "Add context or steer the work?",
     taskStart: "Starting.",
@@ -496,11 +463,8 @@ const MESSAGES: Record<PersonalityId, Record<MessageKey, string>> = {
     verifyPassed: "Passed.",
     verifyFailed: "Failed.",
     retrying: "Retry #{n}.",
-    disclaimer: "{agentName} may err. Verify.",
   },
   creative: {
-    welcome: "{agentName} awakens{userGreeting}.",
-    welcomeSubtitle: "Let's create something amazing.",
     placeholder: "What shall we dream up?",
     placeholderActive: "Add context or steer the work?",
     taskStart: "The journey begins!",
@@ -517,11 +481,8 @@ const MESSAGES: Record<PersonalityId, Record<MessageKey, string>> = {
     verifyPassed: "It shines!",
     verifyFailed: "Needs refinement.",
     retrying: "A fresh canvas (take {n}).",
-    disclaimer: "{agentName} is creative, not infallible. Verify the important bits.",
   },
   technical: {
-    welcome: "{agentName} online{userGreeting}.",
-    welcomeSubtitle: "Awaiting input.",
     placeholder: "Enter command.",
     placeholderActive: "Add context or steer the work?",
     taskStart: "Initiating.",
@@ -538,11 +499,8 @@ const MESSAGES: Record<PersonalityId, Record<MessageKey, string>> = {
     verifyPassed: "Verification: PASS.",
     verifyFailed: "Verification: FAIL.",
     retrying: "Retry attempt {n}.",
-    disclaimer: "{agentName} output may contain errors. Validate critical data.",
   },
   casual: {
-    welcome: "Yo{userGreeting}! {agentName} here.",
-    welcomeSubtitle: "What's the plan?",
     placeholder: "So, what are we doing?",
     placeholderActive: "Add context or steer the work?",
     taskStart: "Alright, here we go.",
@@ -559,11 +517,8 @@ const MESSAGES: Record<PersonalityId, Record<MessageKey, string>> = {
     verifyPassed: "We good.",
     verifyFailed: "Hmm, not quite.",
     retrying: "Round {n}, fight!",
-    disclaimer: "{agentName} isn't perfect. Double-check the important stuff.",
   },
   custom: {
-    welcome: "{agentName} ready{userGreeting}.",
-    welcomeSubtitle: "What should we work on?",
     placeholder: "What should we work on?",
     placeholderActive: "Add context or steer the work?",
     taskStart: "Starting.",
@@ -580,7 +535,6 @@ const MESSAGES: Record<PersonalityId, Record<MessageKey, string>> = {
     verifyPassed: "Passed.",
     verifyFailed: "Failed.",
     retrying: "Retrying ({n}).",
-    disclaimer: "CoWork OS can make mistakes. Please verify important information.",
   },
 };
 
@@ -616,7 +570,7 @@ function addEmoji(message: string, key: MessageKey, emojiUsage: EmojiUsage): str
  * Get a personalized message
  */
 export function getMessage(key: MessageKey, ctx: AgentMessageContext, detail?: string): string {
-  const { agentName, userName, personality, emojiUsage, quirks, persona } = ctx;
+  const { agentName, userName, personality, emojiUsage, persona } = ctx;
 
   // Get base message for personality
   const messages = MESSAGES[personality] || MESSAGES.professional;
@@ -641,49 +595,7 @@ export function getMessage(key: MessageKey, ctx: AgentMessageContext, detail?: s
   // Add emoji if appropriate
   message = addEmoji(message, key, emojiUsage);
 
-  // Add catchphrase to welcome
-  if (key === "welcomeSubtitle" && quirks.catchphrase) {
-    message = `${message} ${quirks.catchphrase}`;
-  }
-
   return message;
-}
-
-/**
- * Get a random placeholder from personality-appropriate options
- */
-export function getRandomPlaceholder(ctx: AgentMessageContext): string {
-  const { personality, userName, agentName, persona } = ctx;
-
-  const placeholders: Record<PersonalityId, string[]> = {
-    professional: ["What can I help with?", "How may I assist?", `${agentName} standing by.`],
-    friendly: [
-      "What's on your mind?",
-      "What's up?",
-      "Ready when you are!",
-      userName ? `What's next, ${userName}?` : "What's next?",
-    ],
-    concise: ["Task?", "Input?", "Next?"],
-    creative: ["What shall we create?", "What adventure awaits?", "Let's make something."],
-    technical: ["Enter command.", "Awaiting input.", `${agentName} ready.`],
-    casual: [
-      "So what's the plan?",
-      "What are we doing?",
-      userName ? `What's up, ${userName}?` : "What's up?",
-    ],
-    custom: ["What should we work on?", "What's next?", `${agentName} ready.`],
-  };
-
-  const personaOptions = (persona && PERSONA_PLACEHOLDERS[persona]) || [];
-  const options =
-    personaOptions.length > 0
-      ? [...personaOptions]
-      : placeholders[personality] || placeholders.professional;
-
-  if (persona === "companion" && userName) {
-    options.push(`What's next, ${userName}?`);
-  }
-  return options[Math.floor(Math.random() * options.length)];
 }
 
 export default getMessage;

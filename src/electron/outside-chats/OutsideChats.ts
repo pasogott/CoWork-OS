@@ -91,9 +91,8 @@ export class OutsideChats {
         ...(on ? {} : { needs: "turning_on" as const }),
       });
     }
-    // Codex itself speaks no protocol CoWork can use: that takes its adapter.
-    if (hasCodex && !agents.some((agent) => agent.program === "codex-acp")) {
-      sources.push({ id: "codex", name: "Codex", program: "codex-acp", needs: "adding" });
+    if (hasCodex && !agents.some(({ program }) => /^codex(-acp)?$/.test(program))) {
+      sources.push({ id: "codex", name: "Codex", program: "codex", needs: "adding" });
     }
     for (const { id, name, program, enabled } of agents) {
       sources.push({
@@ -220,7 +219,7 @@ export class OutsideChats {
           ? shown
           : [{ role: "user", text: `${title}\n\n${WITHOUT_MESSAGES}`, at: chat.updatedAt }],
       saved: {
-        message: `This session goes on with a ${agent?.name ?? "Claude Code"} chat from outside CoWork.`,
+        message: `This session goes on with a ${agent?.name ?? "Claude Code"} chat from outside CoWork OS.`,
         ...(agent
           ? { [CONNECTED_AGENT_SESSION_FIELD]: { id, agentId: agent.id, cwd, outside: true } }
           : { [CLAUDE_CODE_SESSION_FIELD]: { id, cwd, outside: true } }),

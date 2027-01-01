@@ -41,6 +41,7 @@ import {
 } from "../../state/film-studio-store";
 import type { SettingsTarget } from "../SettingsNav/settings-pages";
 import { ChannelPanel } from "./ChannelPanel";
+import { ChannelResizeHandle } from "./ChannelResizeHandle";
 import { ConversationSheet } from "./ConversationSheet";
 import { CrewTab } from "./CrewTab";
 import { FilmHeader } from "./FilmHeader";
@@ -89,6 +90,9 @@ export interface StudioViewProps {
   tabs: SessionTabsStore;
   folder?: { id: string; name: string } | null;
   onFolderOpened?: () => void;
+  /** Opens the crew of this project, such as from the session of one of its agents. */
+  crewOf?: string | null;
+  onCrewOpened?: () => void;
   onOpenSession: (taskId: string) => void;
   onOpenSettings: (target: SettingsTarget) => void;
   onNotify: (toast: Omit<ToastNotification, "id">) => void;
@@ -112,6 +116,8 @@ function StudioPane({
   paneId,
   folder,
   onFolderOpened,
+  crewOf,
+  onCrewOpened,
   onOpenSession,
   onOpenSettings,
   onNotify,
@@ -133,6 +139,18 @@ function StudioPane({
     setIntent(null);
     onFolderOpened?.();
   }, [folder, onFolderOpened]);
+
+  useEffect(() => {
+    if (!crewOf) return;
+    setPlace((current) => ({
+      ...current,
+      route: { page: "film", filmId: crewOf },
+      tab: "crew",
+    }));
+    setCreating(null);
+    setIntent(null);
+    onCrewOpened?.();
+  }, [crewOf, onCrewOpened]);
   const { route } = place;
   const filmId = route.page === "film" ? route.filmId : null;
   const machines = useStudioMachines();
@@ -397,17 +415,17 @@ export function FilmPage({
   const needsYou = filmNeedsYou(snapshot, useSettledMessages(filmId));
   const newCuts = snapshot.cuts.filter((cut) => waitsForDecision(cut, snapshot.cuts)).length;
   const tabs: Array<Choice<StudioTab>> = [
-    ...(movie ? [{ value: "shots" as const, label: "Shots", count: snapshot.shots.length }] : []),
-    {
-      value: "work",
-      label: "Work",
-      count: snapshot.items?.filter((item) => item.status !== "done").length ?? 0,
-    },
     {
       value: "crew",
       label: "Crew",
       count: needsYou || seats.length,
       attention: needsYou > 0,
+    },
+    ...(movie ? [{ value: "shots" as const, label: "Shots", count: snapshot.shots.length }] : []),
+    {
+      value: "work",
+      label: "To-dos",
+      count: snapshot.items?.filter((item) => item.status !== "done").length ?? 0,
     },
     { value: "machines", label: "Machines", count: snapshot.jobs.filter(isJobOpen).length },
     {
@@ -500,6 +518,7 @@ export function FilmPage({
         </TabPanel>
         {channelBeside && (
           <aside className="fs-channel-side" aria-label="Channel">
+            <ChannelResizeHandle />
             <ChannelPanel
               {...page}
               draft={draft}

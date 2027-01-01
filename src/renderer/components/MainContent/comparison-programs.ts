@@ -5,6 +5,7 @@ import {
   type ClaudeCodeState,
 } from "../../../shared/claude-code-runtime";
 import {
+  canPlanFirst,
   connectedAgentAccessFor,
   connectedAgentAccessMessage,
   optionsForModel,
@@ -57,12 +58,12 @@ export function comparisonProgramAccess(
     ),
   );
   if (access.includes(null))
-    return "Both runs share one access profile. Installed programs run outside CoWork’s sandbox.";
+    return "Both runs share one access profile. Installed programs run outside CoWork OS’s sandbox.";
   if (!access.includes("full")) {
     const one = names.length === 1;
-    return `${shared} ${names.join(" and ")} ${one ? "runs" : "run"} outside CoWork’s sandbox and ${one ? "asks" : "ask"} you before every change.`;
+    return `${shared} ${names.join(" and ")} ${one ? "runs" : "run"} outside CoWork OS’s sandbox and ${one ? "asks" : "ask"} you before every change.`;
   }
-  return `${shared} ${names.join(" and ")} ${names.length === 1 ? "runs" : "run"} outside CoWork’s sandbox and ${names.length === 1 ? "decides" : "decide"} when to ask.`;
+  return `${shared} ${names.join(" and ")} ${names.length === 1 ? "runs" : "run"} outside CoWork OS’s sandbox and ${names.length === 1 ? "decides" : "decide"} when to ask.`;
 }
 
 export function comparisonProgramProblem(
@@ -94,7 +95,9 @@ export function comparisonProgramProblem(
     if (!agent) return `${label}’s agent is unavailable. Reconnect it or choose another source.`;
     if (!connectedAgentAccessFor(access, agent.program))
       return `${label} · ${connectedAgentAccessMessage(agent.name, agent.program)}`;
-    const problem = describeAgentProblem(agent) || describeUnsupportedDraft(agent.name, draft);
+    const problem =
+      describeAgentProblem(agent) ||
+      describeUnsupportedDraft(agent.name, draft, canPlanFirst(agent.program));
     if (problem) return `${label} · ${problem}`;
     if (
       agent.status.state !== "ready" ||

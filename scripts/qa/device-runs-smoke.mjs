@@ -153,6 +153,7 @@ export default async function run({ app, page, profile, seeded, shot, relaunch, 
         COWORK_CONTROL_PLANE_HOST: host,
         COWORK_CONTROL_PLANE_PORT: String(port),
         COWORK_IMPORT_ENV_SETTINGS: "1",
+        COWORK_SKIP_ENV_FILE: "1",
         COWORK_LLM_PROVIDER: "ollama",
         OLLAMA_BASE_URL: `http://${host}:${modelPort}`,
         OLLAMA_MODEL: "fixture-model",
@@ -615,7 +616,7 @@ export default async function run({ app, page, profile, seeded, shot, relaunch, 
         const choose = (options) => {
           const ext = options.filters[0].extensions[0];
           if (!["cwunlock", "cwrun"].includes(ext)) throw new Error("Unexpected dialog");
-          return path.join(dir, ext, "CoWork." + ext);
+          return path.join(dir, ext, "CoWork OS." + ext);
         };
         const confirm = dialog.showMessageBox;
         dialog.showMessageBox = async (...args) =>

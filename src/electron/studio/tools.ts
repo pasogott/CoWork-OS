@@ -58,7 +58,7 @@ export const STUDIO_TOOLS: readonly StudioToolDefinition[] = [
   {
     name: "studio_inbox",
     description:
-      "Reads the messages for you that you have not read yet, from the director and the other agents, and marks them as read. Use it at the start of a turn and between longer steps.",
+      "Reads the messages for you that you have not read yet, from the director and the other agents, and marks them as read. Use it at the start of a turn, between longer steps and right before you end your turn.",
     inputSchema: { type: "object", properties: {} },
   },
   {
@@ -127,7 +127,7 @@ export const STUDIO_TOOLS: readonly StudioToolDefinition[] = [
   {
     name: "studio_item_update",
     description:
-      "Add a work item with a title or update your own item by its stable code. An unassigned item becomes yours. New work is todo until you set it to working. Ask the owner to mark it done.",
+      "Add a work item with a title or update your own item by its stable code. The owner sees work items under To-dos. An unassigned item becomes yours. New work is todo until you set it to working. Ask the owner to mark it done.",
     inputSchema: {
       type: "object",
       properties: {
@@ -189,7 +189,7 @@ export const STUDIO_TOOLS: readonly StudioToolDefinition[] = [
   {
     name: "studio_job_start",
     description:
-      "Starts a long job, such as a render or a simulation, on a GPU machine the director opened to the crew. It goes on when you stop. Sends the film's code and the named files first and, when you name the frames, CoWork counts them, copies them back and compares them. Try one frame before the whole shot.",
+      "Starts a long job, such as a render or a simulation, on a GPU machine the director opened to the crew. It goes on when you stop. Sends the film's code and the named files first and, when you name the frames, CoWork OS counts them, copies them back and compares them. Try one frame before the whole shot.",
     inputSchema: {
       type: "object",
       properties: {

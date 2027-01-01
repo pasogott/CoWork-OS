@@ -19,6 +19,7 @@ import {
   type RemoteOAuthForm,
   type StoredRemoteSecrets,
 } from "./mcp-remote-oauth-form";
+import { McpApiKeyField, mcpApiKeyUpdate } from "./McpApiKeyField";
 import { WorkdayAgentSetupModal } from "./WorkdayAgentSetupModal";
 import type { WorkdayAdminDisplay } from "./workday-agent-setup-model";
 import { McpServerToolsList, nextDisabledTools } from "./McpServerTools/McpServerToolsList";
@@ -225,7 +226,7 @@ export function MCPSettings({
   const updateRemote = (patch: Partial<RemoteOAuthForm>) =>
     setRemote((prev) => ({ ...prev, ...patch }));
   const [showAddTunnelForm, setShowAddTunnelForm] = useState(false);
-  const [newTunnelName, setNewTunnelName] = useState("CoWork tools");
+  const [newTunnelName, setNewTunnelName] = useState("CoWork OS tools");
   const [newTunnelRelayUrl, setNewTunnelRelayUrl] = useState("http://127.0.0.1:8787");
   const [newTunnelTargetType, setNewTunnelTargetType] =
     useState<SecureMcpTunnelTargetType>("cowork-host");
@@ -281,6 +282,7 @@ export function MCPSettings({
   const [editingServer, setEditingServer] = useState<string | null>(null);
   const [editServerArgs, setEditServerArgs] = useState("");
   const [editServerEnv, setEditServerEnv] = useState("");
+  const [editApiKey, setEditApiKey] = useState("");
   const [editApprovalMode, setEditApprovalMode] = useState<MCPToolApprovalMode>("auto");
   const [editReviewedReadOnlyTools, setEditReviewedReadOnlyTools] = useState("");
   const [readReviewBaseline, setReadReviewBaseline] = useState({
@@ -792,6 +794,7 @@ export function MCPSettings({
           .join("\n")
       : "";
     setEditServerEnv(envString);
+    setEditApiKey("");
     setEditApprovalMode(config.defaultToolsApprovalMode || "auto");
     const reviewedTools = config.reviewedReadOnlyTools?.join("\n") ?? "";
     setEditReviewedReadOnlyTools(reviewedTools);
@@ -833,6 +836,7 @@ export function MCPSettings({
       await invokeMcpApi("updateMCPServer", editingServer, {
         args: args.length > 0 ? args : undefined,
         env: Object.keys(env).length > 0 ? env : undefined,
+        ...mcpApiKeyUpdate(config?.auth, editApiKey),
         defaultToolsApprovalMode: editApprovalMode,
         ...(editReviewedReadOnlyTools !== readReviewBaseline.text
           ? {
@@ -1015,6 +1019,8 @@ export function MCPSettings({
     return <div className="settings-loading">Loading MCP settings...</div>;
   }
 
+  const editedServer = settings?.servers.find((server) => server.id === editingServer);
+
   return (
     <div className="mcp-settings">
       {/* Sub-navigation */}
@@ -1079,7 +1085,7 @@ export function MCPSettings({
               </div>
             </div>
             <p className="settings-description">
-              Connect to MCP servers to extend CoWork with additional tools. Tools from connected
+              Connect to MCP servers to extend CoWork OS with additional tools. Tools from connected
               servers will be available to the AI agent.
             </p>
 
@@ -1739,8 +1745,8 @@ export function MCPSettings({
             </button>
           </div>
           <p className="settings-description">
-            Expose selected local MCP tools through an outbound-only CoWork relay. No public port is
-            opened on this machine.
+            Expose selected local MCP tools through an outbound-only CoWork OS relay. No public port
+            is opened on this machine.
           </p>
 
           {showAddTunnelForm && (
@@ -1772,7 +1778,7 @@ export function MCPSettings({
                     setNewTunnelTargetType(e.target.value as SecureMcpTunnelTargetType)
                   }
                 >
-                  <option value="cowork-host">CoWork MCP host</option>
+                  <option value="cowork-host">CoWork OS MCP host</option>
                   <option value="http">Private HTTP MCP URL</option>
                 </select>
               </div>
@@ -2158,6 +2164,11 @@ export function MCPSettings({
               </button>
             </div>
             <div className="mcp-modal-content">
+              <McpApiKeyField
+                auth={editedServer?.auth}
+                value={editApiKey}
+                onChange={setEditApiKey}
+              />
               <div className="settings-field">
                 <label htmlFor="mcp-tool-approval-mode">Tool approvals</label>
                 <select

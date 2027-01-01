@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  askFirstWords,
   connectedAgentAccessFor,
   connectedAgentAccessMessage,
   getConnectedAgentRuntime,
@@ -7,6 +8,7 @@ import {
   type ConnectedAgentKind,
   type ConnectedAgentsState,
   type ConnectedAgentView,
+  type PlanLimits,
 } from "../../shared/connected-agents";
 import type { AccessProfileDefinition } from "../../shared/access-profiles";
 import type { ConnectedAgentRuntimeConfig, Task } from "../../shared/types";
@@ -35,7 +37,21 @@ export function useConnectedAgents(enabled = true): ConnectedAgentsState | null 
     const onChanged = (event: Event) =>
       setState((event as CustomEvent<ConnectedAgentsState>).detail);
     window.addEventListener(CHANGED_EVENT, onChanged);
-    return () => window.removeEventListener(CHANGED_EVENT, onChanged);
+    const stopLimits = window.electronAPI.onConnectedAgentLimits?.(({ agentId, limits }) =>
+      setState(
+        (current) =>
+          current && {
+            ...current,
+            agents: current.agents.map((agent) =>
+              agent.id === agentId ? { ...agent, limits } : agent,
+            ),
+          },
+      ),
+    );
+    return () => {
+      window.removeEventListener(CHANGED_EVENT, onChanged);
+      stopLimits?.();
+    };
   }, [enabled]);
   return state;
 }
@@ -63,6 +79,8 @@ export interface AgentSessions {
   running: ConnectedAgentRuntimeConfig | null;
   /** Which program that is; undefined while it isn't known. */
   runningProgram?: ConnectedAgentKind;
+  /** Its plan limits, once it reported them. */
+  runningLimits?: PlanLimits;
   forNewSession?: AgentChoice;
   forSession?: AgentChoice;
 }
@@ -121,6 +139,7 @@ export function useAgentSessions(input: {
       : null,
     running,
     runningProgram: runningAgent?.program,
+    runningLimits: runningAgent?.limits,
     forNewSession:
       offerNew && agents.length > 0
         ? {
@@ -166,10 +185,10 @@ export function describeAgentAccess(
 ): string {
   const access = connectedAgentAccessFor(profile, program);
   if (access === "ask") {
-    return `${name} asks you before every change, command and web page. Reading in the workspace doesn't ask. It runs outside CoWork's sandbox, so CoWork relies on it to ask.`;
+    return `${name} ${askFirstWords(program)} It runs outside CoWork OS's sandbox, so CoWork OS relies on it to ask.`;
   }
   return access === "full"
-    ? `${name} changes files, runs commands and uses the network, and decides itself what to ask. CoWork's protected locations and blocked commands stay off limits for what it asks about.`
+    ? `${name} changes files, runs commands and uses the network, and decides itself what to ask. CoWork OS's protected locations and blocked commands stay off limits for what it asks about.`
     : connectedAgentAccessMessage(name, program);
 }
 

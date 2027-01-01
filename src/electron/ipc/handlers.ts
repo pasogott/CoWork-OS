@@ -216,10 +216,7 @@ function validateComposerDraftOwner(
   if (!scope) throw new Error("Invalid composer draft scope.");
   const workspaceId = requireString(request.workspaceId, "workspaceId");
   if (workspaceId.length > 256) throw new Error("workspaceId is too long.");
-  const surface =
-    request.surface === "side-chat" || request.surface === "main" || request.surface === "build"
-      ? request.surface
-      : null;
+  const surface = isComposerDraftSurface(request.surface) ? request.surface : null;
   if (!surface) throw new Error("Invalid composer draft surface.");
   const taskId = optionalString(request.taskId) ?? null;
   const remoteDeviceId = optionalString(request.remoteDeviceId);
@@ -316,10 +313,11 @@ import {
   normalizeHostname,
 } from "../security/address-classes";
 import { getLocalPreviewProcessService } from "../preview/LocalPreviewProcessService";
-import { resolvePreviewCheckout } from "../preview/preview-checkout";
+import { resolvePreviewCheckout, resolvePreviewFolder } from "../preview/preview-checkout";
 import { requirePreviewScript } from "../preview/checkout-manifest";
 import { setupVisualCheckHandlers } from "./visual-check-handlers";
 import { setupRelatedBranchHandlers } from "./related-branch-handlers";
+import { setupProjectAppHandlers } from "./project-app-handlers";
 import { setupGitHubWorkHandlers } from "./github-work-handlers";
 import { setupPhoneScreenHandlers } from "./phone-screen-handlers";
 import { setupPullRequestReviewHandlers } from "./pull-request-review-handlers";
@@ -392,6 +390,7 @@ import {
   COMPOSER_DRAFT_MAX_ATTACHMENT_SIZE,
   COMPOSER_DRAFT_MAX_ATTACHMENT_TOTAL_BYTES,
   composerDraftMatchesOwner,
+  isComposerDraftSurface,
   normalizeComposerDraft,
   type ComposerDraft,
 } from "../../shared/composer-drafts";
@@ -497,6 +496,7 @@ import {
   ChannelSpecializationUpdateSchema,
   GuardrailSettingsSchema,
   EmailChannelConfigSchema,
+  ListedTaskIdSchema,
   UUIDSchema,
   WorkspaceIdSchema,
   StringIdSchema,
@@ -563,6 +563,7 @@ import { setupApprovalControlHandlers } from "./approval-control-handlers";
 import { setupManagedSessionHandlers } from "./managed-session-handlers";
 import { setupSessionInviteAcceptHandler } from "./session-invite-handlers";
 import { setupFileHubHandlers } from "./file-hub-handlers";
+import { makeLibraryThumbnail } from "../file-hub/library-thumbnail";
 import { setupWorkspaceProjectHandlers } from "./workspace-project-handlers";
 import { createPersonTaskStarter } from "./start-person-task";
 import { createWorkspaceRemover } from "./workspace-removal";
@@ -643,6 +644,7 @@ import { computerScreens } from "../computer-use/computer-screens";
 import { HostComputers } from "../computer-use/host-computers";
 import { registerAndroidPhoneHandlers } from "./android-phone-handlers";
 import { ComputerUseHelperRuntime } from "../computer-use/helper-runtime";
+import { getLocalComputerUseProvider } from "../computer-use/provider";
 import { CuaSpaceClient, testCuaSpaceConnection } from "../computer-use/cua-space/client";
 import {
   CuaSpaceSettingsManager,
@@ -750,6 +752,8 @@ import { SESSION_WINDOW_CHANNELS } from "../../shared/session-windows";
 import { setupSessionWindowHandlers } from "./session-window-handlers";
 import { setupOnboardingHandlers } from "./onboarding-handlers";
 import { setupSecondOpinionHandlers } from "./second-opinion-handlers";
+import { setupSkillDraftHandlers } from "./skill-draft-handlers";
+import { SkillDraftService } from "../agent/skills/SkillDraftService";
 import { setupAgentHandoffHandlers } from "./agent-handoff-handlers";
 import { setupOutsideChatHandlers } from "./outside-chat-handlers";
 import { findWorkspaceOf, OutsideChats } from "../outside-chats/OutsideChats";
@@ -763,6 +767,7 @@ import { isPersonalRuntime, personalRuntimeName } from "../../shared/connected-a
 import { ClaudeCodeSettingsManager } from "../agent/claude-code/settings";
 import { ConnectedAgentsStore } from "../agent/connected-agents/settings";
 import { setupConnectedAgentHandlers } from "./connected-agent-handlers";
+import { setupLocalModelHandlers } from "./local-model-handlers";
 import { setupMeshyHandlers } from "./meshy-handlers";
 import { AnswerDataError, readAnswerDataTable } from "../answer-surfaces/answer-data";
 import { AnswerToolDataStore } from "../answer-surfaces/AnswerToolDataStore";
@@ -1298,6 +1303,7 @@ rateLimiter.configure(IPC_CHANNELS.TASK_PROPOSAL_START, RATE_LIMIT_CONFIGS.limit
 rateLimiter.configure(IPC_CHANNELS.TASK_PROPOSAL_START_ALL, RATE_LIMIT_CONFIGS.limited);
 rateLimiter.configure(IPC_CHANNELS.TASK_PROPOSAL_DO_HERE, RATE_LIMIT_CONFIGS.limited);
 rateLimiter.configure(IPC_CHANNELS.TASK_PROPOSAL_DISMISS, RATE_LIMIT_CONFIGS.standard);
+rateLimiter.configure(IPC_CHANNELS.CUSTOM_SKILL_SET_SUGGESTIONS, RATE_LIMIT_CONFIGS.standard);
 rateLimiter.configure(IPC_CHANNELS.SESSION_HANDOFF_EXPORT_IPC, RATE_LIMIT_CONFIGS.standard);
 rateLimiter.configure(IPC_CHANNELS.SUGGESTIONS_LIST, RATE_LIMIT_CONFIGS.frequent);
 rateLimiter.configure(IPC_CHANNELS.SUGGESTIONS_LIST_FOR_WORKSPACES, RATE_LIMIT_CONFIGS.frequent);
@@ -1447,7 +1453,7 @@ async function approveTerminalCommand(params: {
   }
   if (/\bapply_patch\b/.test(params.command)) {
     throw new Error(
-      "Terminal tabs cannot invoke apply_patch, and CoWork has no apply_patch tool. Use edit_file to change an existing file or write_file to create or replace one.",
+      "Terminal tabs cannot invoke apply_patch, and CoWork OS has no apply_patch tool. Use edit_file to change an existing file or write_file to create or replace one.",
     );
   }
   const approved = await params.agentDaemon.requestApproval(
@@ -2037,6 +2043,24 @@ export async function setupIpcHandlers(
       isLocalOwner,
       visibleTaskIds: async (event, workspaceId) =>
         (await listVisibleTasks(event, workspaceId))?.map((task) => task.id),
+      thumbnail: async (event, { path: filePath, artifactId, workspacePath }) => {
+        // The same checks as opening the file.
+        let file: string | null = null;
+        try {
+          if (artifactId !== undefined) {
+            file = (await getLibraryPreview(event, artifactId, filePath)).realPath;
+          } else if (workspacePath?.trim()) {
+            const found = await resolveExistingPathForViewer(filePath, workspacePath, {
+              requireWorkspaceContainment: true,
+              exactPath: true,
+            });
+            file = found.realPath || found.resolvedPath;
+          }
+        } catch {
+          // Moved, deleted or not theirs to read: opening the file says why.
+        }
+        return file ? makeLibraryThumbnail(file) : null;
+      },
     },
   );
   setupTaskTraceHandlers({
@@ -5615,7 +5639,7 @@ export async function setupIpcHandlers(
 
   ipcMain.handle(IPC_CHANNELS.TASK_PIN, async (_, id: string) => {
     checkRateLimit(IPC_CHANNELS.TASK_PIN);
-    const validated = validateInput(UUIDSchema, id, "task ID");
+    const validated = validateInput(ListedTaskIdSchema, id, "task ID");
     const task = await taskRepo.togglePin(validated);
     if (!task) {
       throw new Error(`Task not found: ${validated}`);
@@ -6052,7 +6076,7 @@ export async function setupIpcHandlers(
   const lifecycleHooksWorkspace = async (value: unknown) => {
     const id = validateInput(WorkspaceIdSchema, value, "workspace id");
     const workspace = await workspaceRepo.findById(id);
-    if (!workspace) throw new Error("This folder is no longer in CoWork.");
+    if (!workspace) throw new Error("This folder is no longer in CoWork OS.");
     return workspace;
   };
   ipcMain.handle(IPC_CHANNELS.LIFECYCLE_HOOKS_STATUS, async (event, workspaceId: unknown) => {
@@ -6745,7 +6769,7 @@ export async function setupIpcHandlers(
     const workspace = await workspaceRepo.findById(info.workspaceId);
     if (!task || !workspace) throw new Error("The preview task is unavailable.");
     if (restarting) assertTerminalShellAllowed(workspace, task);
-    const source = await resolvePreviewCheckout(
+    const source = await (restarting ? resolvePreviewCheckout : resolvePreviewFolder)(
       agentDaemon,
       workspace,
       task,
@@ -6837,6 +6861,7 @@ export async function setupIpcHandlers(
       taskId: info.taskId,
       sessionId: `local-preview:${info.id}`,
       url: info.url,
+      show: true,
     });
     return info;
   });
@@ -6887,6 +6912,13 @@ export async function setupIpcHandlers(
   };
   setupVisualCheckHandlers(checkoutReview);
   setupRelatedBranchHandlers(checkoutReview);
+  setupProjectAppHandlers({
+    ...checkoutReview,
+    isOwner: isLocalOwner,
+    findTask: (taskId) => taskRepo.findById(taskId),
+    findWorkspace: (workspaceId) => workspaceRepo.findById(workspaceId),
+    assertShellAllowed: assertTerminalShellAllowed,
+  });
   const releaseReviewService = setupReleaseReviewHandlers({
     ...checkoutReview,
     artifacts: artifactRepo,
@@ -6902,7 +6934,7 @@ export async function setupIpcHandlers(
     workspaceIds: async () => (await workspaceRepo.findAll()).map((workspace) => workspace.id),
     usedBy: async (info) => {
       const terminals = TerminalPtyManager.getInstance();
-      const running = (status: string) => status === "starting" || status === "running";
+      const running = (status: string) => status === "starting" || status === "ready";
       return checkoutUser(agentDaemon, info, {
         terminals: terminals
           .listTabs(info.workspaceId)
@@ -7015,6 +7047,7 @@ export async function setupIpcHandlers(
         : [],
       registryUrl: typeof stored.registryUrl === "string" ? stored.registryUrl : undefined,
       autoUpdate: stored.autoUpdate === true,
+      suggestSkillsFromWork: stored.suggestSkillsFromWork !== false,
       allowlist: Array.isArray(stored.allowlist)
         ? stored.allowlist.filter((value): value is string => typeof value === "string")
         : undefined,
@@ -7149,6 +7182,17 @@ export async function setupIpcHandlers(
     customSkillLoader.clearEligibilityCache();
     await ensureCustomSkillLoaderInitialized();
     await customSkillLoader.reloadSkills();
+    return skillsConfig;
+  });
+
+  ipcMain.handle(IPC_CHANNELS.CUSTOM_SKILL_SET_SUGGESTIONS, async (_, enabled: unknown) => {
+    checkRateLimit(IPC_CHANNELS.CUSTOM_SKILL_SET_SUGGESTIONS);
+    skillsConfig = {
+      ...skillsConfig,
+      suggestSkillsFromWork: validateInput(z.boolean(), enabled, "skill suggestions switch"),
+    };
+    secureSettingsRepo.save("skills", skillsConfig);
+    customSkillLoader.updateConfig(skillsConfig);
     return skillsConfig;
   });
 
@@ -10595,7 +10639,7 @@ export async function setupIpcHandlers(
   // timer-driven delivery share one fence and one shutdown.
   const getPulseService = async () => {
     const service = options?.getPulseService?.();
-    if (!service) throw new Error("CoWork Pulse is unavailable in this session.");
+    if (!service) throw new Error("CoWork OS Pulse is unavailable in this session.");
     return service;
   };
   ipcMain.handle(IPC_CHANNELS.PULSE_GET_SETTINGS, async () => {
@@ -11288,6 +11332,8 @@ export async function setupIpcHandlers(
 
   // Local AI (MLX-LM / hf-agents / llama.cpp) handlers
   setupLocalAIHandlers();
+  // Models CoWork downloads and runs itself.
+  setupLocalModelHandlers({ getMainWindow: computerUseMainWindow });
 
   // Notification handlers
   setupNotificationHandlers();
@@ -11485,8 +11531,8 @@ export async function setupIpcHandlers(
         ),
       // Reads the saved device list only; no device is contacted.
       listDevices: async () => {
-        const { listStoredManagedDevices } = await import("../control-plane/handlers");
-        return listStoredManagedDevices();
+        const { listAttentionDevices } = await import("../control-plane/handlers");
+        return listAttentionDevices();
       },
       listWaitingFlowSteps: () => listWaitingFlowSteps(options?.getRoutineService?.() ?? null),
       listDueCommitments: async () =>
@@ -11693,6 +11739,10 @@ export async function setupIpcHandlers(
     authorizeTask: (event, taskId) => authorizeTaskForEvent(event, taskId, "manage"),
     service: () => agentDaemon.getSecondOpinions(),
   });
+  setupSkillDraftHandlers({
+    authorizeTask: authorizeTaskForEvent,
+    service: new SkillDraftService(agentDaemon),
+  });
 
   // 3D model cards in chat and the Meshy connector's cards and gallery.
   setupMeshyHandlers({
@@ -11765,7 +11815,7 @@ export async function setupIpcHandlers(
       const userData = await fs.realpath(getUserDataDir()).catch(() => getUserDataDir());
       const fromUserData = path.relative(userData, readPath);
       if (!relativePathEscapes(fromUserData)) {
-        throw new AnswerDataError("CoWork's own data cannot be used as answer data");
+        throw new AnswerDataError("CoWork OS's own data cannot be used as answer data");
       }
       if (evaluateWorkspaceFilesystemAccess(workspace, readPath, "read").decision !== "allow") {
         throw new AnswerDataError("This workspace's settings do not allow reading that file");
@@ -12523,7 +12573,7 @@ function setupMCPHandlers(): void {
 
   ipcMain.handle(IPC_CHANNELS.COMPUTER_USE_GET_STATUS, async () => {
     const sm = ComputerUseSessionManager.getInstance();
-    const helperStatus = await ComputerUseHelperRuntime.getInstance().getStatus();
+    const helperStatus = await getLocalComputerUseProvider().getStatus();
     return {
       activeTaskId: sm.getActiveTaskId(),
       platform: helperStatus.platform,
@@ -12533,6 +12583,7 @@ function setupMCPHandlers(): void {
       accessibilityTrusted: helperStatus.accessibility,
       screenCaptureStatus: helperStatus.screenRecording ? "granted" : "denied",
       error: helperStatus.error ?? null,
+      linux: helperStatus.linux ?? null,
     };
   });
 
@@ -13811,7 +13862,9 @@ function setupMemoryHandlers(
         if (!workspace?.path) {
           return null;
         }
-        const recentTask = (await previewTaskRepo.findByWorkspace(workspaceId, 1))[0];
+        const recentTask = (
+          await previewTaskRepo.findByWorkspace(workspaceId, 1, 0, { localOnly: true })
+        )[0];
         const taskPrompt =
           typeof recentTask?.prompt === "string" && recentTask.prompt.trim().length > 0
             ? recentTask.prompt

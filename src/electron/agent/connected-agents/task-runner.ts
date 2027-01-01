@@ -1,8 +1,10 @@
 /** Connects ConnectedAgentRunner to one CoWork task: its access, cards, events and history. */
 import { getConnectedAgentRuntime } from "../../../shared/connected-agents";
+import { isPlanning } from "../../../shared/interaction-mode";
 import type { Task, Workspace } from "../../../shared/types";
 import { getStudioBridge } from "../../studio/crew/bridge";
 import { loadPolicies } from "../../admin/policies";
+import { createQuestionAsker, type QuestionDaemon } from "../agent-questions";
 import { UNATTENDED_ANSWER_MS } from "../approval-timeouts";
 import {
   earlierConversation,
@@ -20,13 +22,15 @@ import { ConnectedAgentsStore } from "./settings";
 import { ANSWER_CALL_WITHIN_MS, sharedToolsForAgent } from "./shared-tools";
 
 type TaskDaemon = Pick<AgentDaemon, "requestApproval" | "getAgentReplayEvents" | "getTask"> &
-  Partial<SharedToolsDaemon>;
+  Partial<SharedToolsDaemon> &
+  QuestionDaemon;
 
 export function createConnectedAgentTaskRunner(input: {
   daemon: TaskDaemon;
   getTask: () => Task;
   getWorkspace: () => Workspace;
   emitEvent: (type: string, payload: Record<string, unknown>) => void;
+  onReady?: () => void;
 }): ConnectedAgentRunner {
   const { daemon } = input;
   const taskId = input.getTask().id;
@@ -46,7 +50,9 @@ export function createConnectedAgentTaskRunner(input: {
     getAgent,
     getAccess,
     getChoices: () => runtime()?.options ?? {},
+    isPlanning: () => isPlanning(input.getTask().agentConfig),
     emitEvent: input.emitEvent,
+    onReady: input.onReady,
     ask: async (question, signal, access) => {
       let unanswered = false;
       const always = access === "ask" || question.unrecognized === true;
@@ -74,6 +80,7 @@ export function createConnectedAgentTaskRunner(input: {
       if (unanswered) throw new NobodyAnswered();
       return approved;
     },
+    askQuestions: createQuestionAsker(daemon, taskId),
     loadSessionId: (agentId) =>
       // A conversation from before the session left the agent lacks everything said since.
       findSavedAgentSession(

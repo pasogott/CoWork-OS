@@ -17,10 +17,12 @@ import { isCanonicalWriteToolName, isMemoryWriteToolName } from "./tool-semantic
 import { MEETING_ARTIFACT_TOOLS, hasMeetingArtifactIntent } from "./meeting-tool-intent";
 import { CREDENTIAL_REQUEST_TOOL, hasCredentialIntent } from "./credential-tool-intent";
 import { hasGpuMachineIntent } from "./gpu-tool-intent";
-import { isGpuToolName } from "../../shared/gpu-machines";
+import { asksForLinuxApp } from "./linux-app-intent";
+import { isGpuRentalToolName, isGpuToolName } from "../../shared/gpu-machines";
 import { STUDIO_TOOL_NAMES } from "../studio/tools";
 import { isVisualAnalysisTool } from "../../shared/visual-consent";
-import { namesGpuMachine } from "../gpu-machines/request";
+import { asksToRentGpu, namesGpuMachine } from "../gpu-machines/request";
+import { getTaskRentals } from "../studio/rentals/task-rentals";
 import { mentionsSession } from "./tools/session-read";
 
 export type ToolLane =
@@ -392,6 +394,8 @@ export function hasNativeDesktopGuiIntent(taskText: string): boolean {
   if (!taskText) return false;
   if (COMPUTER_USE_INTENT_PATTERN.test(taskText)) return true;
   if (AMBIGUOUS_APP_REFERENCE_PATTERN.test(taskText)) return true;
+  // Only on Linux, so these names change nothing on macOS and Windows.
+  if (process.platform === "linux" && asksForLinuxApp(taskText)) return true;
   const hasOpenOrFocusAction = NATIVE_APP_OPEN_PATTERN.test(taskText);
   if (
     NATIVE_APP_REFERENCE_PATTERN.test(taskText) ||
@@ -465,6 +469,9 @@ function inferToolExposureMetadata(
       exposure: toolName === "gpu_machines" ? "always" : "conditional",
       overlapGroup: "gpu_machine",
     };
+  }
+  if (isGpuRentalToolName(toolName)) {
+    return { lane: "integration", exposure: "conditional", overlapGroup: "gpu_rental" };
   }
   if (toolName.startsWith("pact_")) {
     return { lane: "business", exposure: "conditional", overlapGroup: "business_agent" };
@@ -625,9 +632,21 @@ export function evaluateToolAvailability(
   if (isGpuToolName(normalizedToolName)) {
     return hasGpuMachineIntent(taskText) ||
       namesGpuMachine(taskText) ||
-      Array.from(ctx.recentlyUsedTools ?? []).some((name) => isGpuToolName(String(name)))
+      Array.from(ctx.recentlyUsedTools ?? []).some(
+        (name) => isGpuToolName(String(name)) || isGpuRentalToolName(String(name)),
+      )
       ? { decision: "allow", metadata }
       : { decision: "defer", reason: "gpu_intent_missing", metadata };
+  }
+
+  // Renting one: for GPU work once a cloud account is connected, and for everyone who asks to
+  // rent, because the tool says what to connect first.
+  if (isGpuRentalToolName(normalizedToolName)) {
+    return asksToRentGpu(taskText) ||
+      (hasGpuMachineIntent(taskText) && getTaskRentals()?.hasKey() === true) ||
+      Array.from(ctx.recentlyUsedTools ?? []).some((name) => isGpuRentalToolName(String(name)))
+      ? { decision: "allow", metadata }
+      : { decision: "defer", reason: "gpu_rental_intent_missing", metadata };
   }
 
   // Secrets: offered when the task calls an API or needs a key or token.
@@ -803,6 +822,10 @@ const ALWAYS_MUTATING = new Set([
   "gpu_preview",
   "gpu_job_start",
   "gpu_job_stop",
+  // Spend the person's money, or erase a machine.
+  "gpu_rent",
+  "gpu_rental_extend",
+  "gpu_end_rental",
   // Parks the task, as wait_for_event does.
   "gpu_job_wait",
   // Change the film's shared state, reach other agents or run on a machine. Reading and waiting

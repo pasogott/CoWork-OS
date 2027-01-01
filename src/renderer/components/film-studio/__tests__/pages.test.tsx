@@ -24,7 +24,7 @@ import {
 import { AddFile, ItemForm } from "../ProjectWork";
 import { ShotDialog } from "../ShotDialog";
 import { ShotsTab } from "../ShotsTab";
-import { FilmCard, MachinesSummary, pickEvenly } from "../StudioHome";
+import { cardShots, FilmCard, MachinesSummary, pickEvenly } from "../StudioHome";
 import type { FilmPageContext, StudioTab } from "../studio-page";
 import {
   detectedShots,
@@ -221,7 +221,7 @@ describe("projects", () => {
   ] as const)("keeps %s on a usable project tab at %i", (tab, at) => {
     const html = render(tab, at);
     expect(words(html)).toContain("Write one chapter.");
-    expect(html).toContain('aria-valuetext="0 / 1 work item"');
+    expect(html).toContain('aria-valuetext="0 / 1 to-do"');
     expect(words(html)).toContain("Opening");
     expect(words(html)).toContain("Message @author");
     expect(words(html)).toContain("Author account");
@@ -243,15 +243,15 @@ describe("projects", () => {
     expect(edit).toMatch(/<option[^>]*selected[^>]*>Agent removed/);
     expect(edit).toContain(">Unassigned</option>");
     const submit = renderToStaticMarkup(<AddFile page={page} initialItem="removed" close={noop} />);
-    expect(submit).toMatch(/<option[^>]*selected[^>]*>Work item removed/);
+    expect(submit).toMatch(/<option[^>]*selected[^>]*>To-do removed/);
     expect(submit).toContain(">Entire project</option>");
   });
 
-  it("distinguishes work items from frame counts for screen readers", () => {
+  it("distinguishes to-dos from frame counts for screen readers", () => {
     const work = renderToStaticMarkup(
-      <ProgressBar label="Work in Field notes" unit="work item" done={1} total={2} />,
+      <ProgressBar label="Work in Field notes" unit="to-do" done={1} total={2} />,
     );
-    expect(work).toContain('aria-valuetext="1 / 2 work items"');
+    expect(work).toContain('aria-valuetext="1 / 2 to-dos"');
     const film = renderToStaticMarkup(<ProgressBar label="Shots" done={1} total={2} />);
     expect(film).toContain('aria-valuetext="1 / 2 frames"');
   });
@@ -325,6 +325,47 @@ describe("film page", () => {
   });
 });
 
+describe("a soundtrack among the shots", () => {
+  const base = filmSnapshot();
+  const sound = { ...base.shots[0], id: "sound", code: "soundtrack", framesDir: "" };
+  const snapshot = filmSnapshot({
+    shots: [sound, ...base.shots],
+    cuts: [1, 2, 3].map((n) => ({
+      ...base.cuts[0],
+      id: `sound-${n}`,
+      shotId: "sound",
+      label: `Sound v00${n}`,
+      path: `sound/v00${n}/review.mp4`,
+      createdAt: STUDIO_NOW - 10_000 + n,
+    })),
+  });
+
+  it("plays its newest version and lists them all instead of missing frames", () => {
+    width.value = 1_000;
+    const html = renderToStaticMarkup(shotsTab(pageOf(snapshot), "sound"));
+    const detail = html.slice(html.indexOf('class="fs-shot-detail"'));
+    expect(detail).toContain('<div role="group" aria-label="Sound v003">');
+    expect(detail).toContain('aria-label="Versions of soundtrack"');
+    expect(words(detail)).toMatch(/Versions 3 Open on Review.*v003.*v002.*v001/);
+    expect(words(detail)).not.toMatch(/No folder for the frames|Missing|Render on a machine/);
+    expect(html).toContain(`aria-label="soundtrack, ${sound.title}, 3 versions"`);
+  });
+
+  it("keeps the frames view for a shot that has a frames folder", () => {
+    width.value = 1_000;
+    const html = renderToStaticMarkup(shotsTab(pageOf(snapshot), "shot-3"));
+    expect(html).toContain('aria-label="Finished frames"');
+    expect(html).not.toContain("Versions of");
+  });
+
+  it("is not among the pictures on the film's card", () => {
+    const codes = (shots: typeof snapshot.shots) => cardShots(shots).map((shot) => shot.code);
+    expect(codes(snapshot.shots)).toEqual(codes(base.shots));
+    expect(codes(snapshot.shots)).toHaveLength(5);
+    expect(codes([sound])).toEqual([]);
+  });
+});
+
 describe("the parts around the tabs", () => {
   const whole = (tab: StudioTab, at: number, place: Partial<StudioPlace> = {}) => {
     width.value = at;
@@ -350,10 +391,30 @@ describe("the parts around the tabs", () => {
     );
   };
 
+  it("has the crew first among its tabs", () => {
+    const names = [...whole("shots", 1200).matchAll(/role="tab"[^>]*>([A-Za-z-]+)/g)];
+    expect(names.map(([, name]) => name)).toEqual([
+      "Crew",
+      "Shots",
+      "To-dos",
+      "Machines",
+      "Files",
+      "Review",
+    ]);
+  });
+
+  it("says what the to-dos of a film are for before there is one", () => {
+    const text = words(whole("work", 1200));
+    expect(text).toContain("Work that isn’t a shot, such as the story, the music or the titles.");
+    expect(text).toContain("Only you can mark one done.");
+    expect(text).not.toMatch(/0 of 0|Files · 0/);
+  });
+
   it("has the channel beside the tabs in a wide window", () => {
     const html = whole("shots", 1200);
     expect(html).toContain('<aside class="fs-channel-side" aria-label="Channel">');
     expect(html).not.toMatch(/role="tab"[^>]*>Channel/);
+    expect(html).toMatch(/role="separator"[^>]*aria-label="Resize channel"/);
     expect(html).toContain("&lt;b&gt;Not&lt;/b&gt; bold.");
     preview("film-wide", html, true);
   });
@@ -361,6 +422,7 @@ describe("the parts around the tabs", () => {
   it("makes the channel a tab in a narrow one, and closes it on request in a wide one", () => {
     const narrow = whole("channel", 900);
     expect(narrow).not.toContain("<aside");
+    expect(narrow).not.toContain("Resize channel");
     expect(narrow).toMatch(/aria-selected="true"[^>]*>Channel/);
     const closed = whole("channel", 1200, { channelOpen: false });
     expect(closed).toContain('aria-label="Show the channel"');

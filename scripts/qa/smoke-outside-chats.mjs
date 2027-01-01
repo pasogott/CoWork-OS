@@ -145,11 +145,11 @@ export default async function ({ profile, relaunch, shot }) {
     await openList();
     await dialog.getByText("Turn on Claude Code in Settings").waitFor();
     await program("Codex").click();
-    await dialog.getByText("through the separate Codex ACP adapter").waitFor();
-    await shot("codex-needs-adapter");
+    await dialog.getByText("Add Codex in Settings to continue its chats here.").waitFor();
+    await shot("codex-not-added");
     await program("Claude Code").click();
     await dialog.getByRole("button", { name: "Open Settings" }).click();
-    await page.getByText("What CoWork reads, asks and refuses").first().waitFor();
+    await page.getByText("What CoWork OS reads, asks and refuses").first().waitFor();
     await page.evaluate(async (version) => {
       const api = window.electronAPI;
       await api.setClaudeCodeEnabled({ enabled: true, acceptedDisclosureVersion: version });
@@ -187,7 +187,7 @@ export default async function ({ profile, relaunch, shot }) {
     const tasks = () => page.evaluate(() => window.electronAPI.listTasks());
     const before = (await tasks()).length;
     await openList();
-    await row("pear counter").getByText("In CoWork").waitFor();
+    await row("pear counter").getByText("In CoWork OS").waitFor();
     await row("pear counter").click();
     await dialog.waitFor({ state: "hidden" });
     assert.equal((await tasks()).length, before);

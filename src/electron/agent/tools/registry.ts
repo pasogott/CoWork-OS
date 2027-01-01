@@ -160,9 +160,17 @@ import { MentionTools } from "./mention-tools";
 import { XSearchTools } from "./x-search-tools";
 import { PACT_TOOL_NAMES, PactTools } from "./pact-tools";
 import { GpuMachineTools } from "./gpu-machine-tools";
+import { GpuRentalTools } from "./gpu-rental-tools";
 import { StudioTools } from "./studio-tools";
 import { STUDIO_READ_TOOLS, STUDIO_TOOL_NAMES, isStudioToolName } from "../../studio/tools";
-import { GPU_CHANGE_TOOLS, GPU_TOOL_NAMES, isGpuToolName } from "../../../shared/gpu-machines";
+import {
+  GPU_CHANGE_TOOLS,
+  GPU_RENTAL_TOOL_NAMES,
+  GPU_TOOL_NAMES,
+  isGpuRentalToolName,
+  isGpuToolName,
+  spendsOnGpuRental,
+} from "../../../shared/gpu-machines";
 import { NotionTools } from "./notion-tools";
 import { BoxTools } from "./box-tools";
 import { OneDriveTools } from "./onedrive-tools";
@@ -245,6 +253,9 @@ import { BrowserSettingsManager } from "../../settings/browser-settings-manager"
 import { DEVELOPER_MODE_BROWSER_TOOLS } from "../../../shared/browser-settings";
 import { getCustomSkillLoader } from "../custom-skill-loader";
 import { SkillProposalService, type SkillProposalRecord } from "../skills/SkillProposalService";
+import { SkillDraftService } from "../skills/SkillDraftService";
+import { planSkillSave, writePlannedSkill } from "../skills/skill-materialization";
+import { containsSecret } from "../../memory/sensitive-content";
 import { SkillEvalService, type SkillEvalCase } from "../skills/SkillEvalService";
 import { PersonalityManager } from "../../settings/personality-manager";
 import {
@@ -397,11 +408,16 @@ import {
   refundCharge,
   type PendingCharge,
 } from "../../mcp/tool-costs";
-import { costPolicyForServer, isMeshyServerConfig } from "../../meshy/meshy-server";
+import { costPolicyForServer } from "../../mcp/server-cost-policy";
+import { isMeshyServerConfig } from "../../meshy/meshy-server";
 import { applyMeshyToolResult } from "../../meshy/meshy-tool-results";
 import { getMeshyService } from "../../meshy/meshy-service";
 import { getNumbatService } from "../../security/numbat";
-import { approvalPromptsDisabled, canAnswerInlineApproval } from "../approval-policy";
+import {
+  approvalPromptsDisabled,
+  canAnswerInlineApproval,
+  canAnswerRentalQuestion,
+} from "../approval-policy";
 import { findUnreachableTools, isUnreachableTool } from "./unreachable-tools";
 import type { PictureConsentCards } from "../picture-consent-cards";
 import {
@@ -832,6 +848,7 @@ export class ToolRegistry {
   private xSearchTools: XSearchTools;
   private pactTools: PactTools;
   private gpuMachineTools: GpuMachineTools;
+  private gpuRentalTools: GpuRentalTools;
   private studioTools: StudioTools;
   /** Whether this session fills a seat in a film's crew; read again at the start of a turn. */
   private studioSeat: import("../../../shared/studio").StudioProjectKind | null = null;
@@ -986,6 +1003,7 @@ export class ToolRegistry {
     this.xSearchTools = new XSearchTools(workspace, daemon, taskId);
     this.pactTools = new PactTools(workspace, daemon, taskId);
     this.gpuMachineTools = new GpuMachineTools(workspace, daemon, taskId);
+    this.gpuRentalTools = new GpuRentalTools(daemon, taskId);
     this.studioTools = new StudioTools(workspace, daemon, taskId);
     this.notionTools = new NotionTools(workspace, daemon, taskId);
     this.boxTools = new BoxTools(workspace, daemon, taskId);
@@ -1116,6 +1134,7 @@ export class ToolRegistry {
     const integrationState = {
       xSearch: XSearchTools.hasCredentials(),
       gpuMachines: GpuMachineTools.isConfigured(),
+      gpuRentals: GpuRentalTools.isAvailable(),
       pact: PactTools.isAvailable() ? (PactTools.autoRouteEnabled() ? "auto" : "explicit") : false,
       notion: NotionTools.isEnabled(),
       box: BoxTools.isEnabled(),
@@ -2188,6 +2207,10 @@ export class ToolRegistry {
 
     // GPU machines over SSH, once the person has added one in Settings.
     if (GpuMachineTools.isConfigured()) allTools.push(...GpuMachineTools.getToolDefinitions());
+    // Renting one: for the person's own session, never for an agent of a project in the Studio.
+    if (!this.studioSeat && this.gpuRentalTools.offeredToTask()) {
+      allTools.push(...GpuRentalTools.getToolDefinitions());
+    }
 
     // PACT business agents: only for the owner's own top-level tasks (never sub-agents or
     // channel conversations, whatever the guardrail phase flags say).
@@ -2360,7 +2383,7 @@ export class ToolRegistry {
       allTools.push({
         name: "manage_connector_events",
         description:
-          "Discover MCP Events and ask CoWork to watch one. A matching event can continue this task with saved instructions or start a new task. Use unsubscribe to stop monitoring.",
+          "Discover MCP Events and ask CoWork OS to watch one. A matching event can continue this task with saved instructions or start a new task. Use unsubscribe to stop monitoring.",
         input_schema: {
           type: "object",
           properties: {
@@ -3161,6 +3184,8 @@ export class ToolRegistry {
     if (isGpuToolName(canonicalToolName)) {
       return GpuMachineTools.isLocalLookup(canonicalToolName, input) ? null : "external_service";
     }
+    // Paying for a machine; GpuRentalTools asks with the price it has just read.
+    if (spendsOnGpuRental(canonicalToolName)) return "external_service";
     if (canonicalToolName === "pact_get_conversation") return null;
     if (
       canonicalToolName.startsWith("android_phone_") ||
@@ -3294,6 +3319,8 @@ export class ToolRegistry {
       toolName === "voice_call" ||
       // The PACT admission service asks for approval per operation (effect class, scopes).
       toolName === "pact_send_message" ||
+      // Every rented machine and every higher budget is its own question, with the real price.
+      spendsOnGpuRental(toolName) ||
       // skill_proposal approve asks once its checks pass, showing the draft it will save.
       (toolName === "skill_proposal" && input?.action === "approve") ||
       isComputerUseToolName(toolName)
@@ -3686,9 +3713,12 @@ export class ToolRegistry {
         );
       }
       let hasMatchedPermissionRule = false;
-      const personCanAnswer = canAnswerInlineApproval(taskForApproval, {
-        headless: isHeadlessMode(),
-      });
+      const isGpuRental = isGpuRentalToolName(context.request.name);
+      if (isGpuRental) this.gpuRentalTools.assertMayUse(taskForApproval, this.hasStudioSeat());
+      const personCanAnswer = (isGpuRental ? canAnswerRentalQuestion : canAnswerInlineApproval)(
+        taskForApproval,
+        { headless: isHeadlessMode() },
+      );
       // A sub-agent has nowhere to ask. The person's answer to its main task names the
       // sub-agents, so with one the call goes on to that consent (requestConsent checks it
       // again); without one it is refused as before.
@@ -3915,9 +3945,11 @@ export class ToolRegistry {
               pipeline.approvalSource === "semantic_review" ||
               pipeline.approvalSource === "workspace_policy" ||
               pipeline.approvalSource === "runtime_metadata",
-            // One approval covers one paid call in a game context: no saved rule, recurring
-            // approval or always-allowed app may answer it.
-            ...(gameSpendGate ? { noStandingApproval: true } : {}),
+            // One approval covers one paid call in a game context, or one change at a GPU cloud:
+            // no saved rule, recurring approval or always-allowed app may answer it.
+            ...(gameSpendGate || mcpCharge?.policy.askEveryTime
+              ? { noStandingApproval: true }
+              : {}),
             ...(opensApp
               ? {
                   appAccess: {
@@ -4425,6 +4457,20 @@ export class ToolRegistry {
             request.runtime?.signal instanceof AbortSignal ? request.runtime.signal : undefined,
           ),
         gpuTool === "gpu_machines" || gpuTool === "gpu_job_status"
+          ? readParallelSchedulerSpec
+          : serialSchedulerSpec,
+      );
+    }
+    for (const rentalTool of GPU_RENTAL_TOOL_NAMES) {
+      register(
+        rentalTool,
+        async ({ request }) =>
+          this.gpuRentalTools.execute(
+            rentalTool,
+            request.input,
+            request.runtime?.signal instanceof AbortSignal ? request.runtime.signal : undefined,
+          ),
+        rentalTool === "gpu_rental_offers" || rentalTool === "gpu_rental_status"
           ? readParallelSchedulerSpec
           : serialSchedulerSpec,
       );
@@ -6223,7 +6269,7 @@ Skill Management (create, modify, duplicate skills):
 - skill_duplicate: Duplicate an existing skill with modifications (great for variations)
 - skill_update: Update an existing skill (managed/workspace only, not bundled)
 - skill_delete: Delete a skill (managed/workspace only, not bundled)
-- skill_proposal: Create/list/evaluate/approve/reject approval-gated skill proposals (no auto-mutation)
+- skill_proposal: Draft a skill for the user to save, edit or decline in the conversation, or list/evaluate/approve/reject drafts (no auto-mutation)
 Skills are stored in ~/Library/Application Support/cowork-os/skills/ (managed) or workspace/skills/ (workspace).
 
 Code Tools (PREFERRED for code navigation and editing):
@@ -6299,6 +6345,16 @@ GPU machines the user rents or owns, over SSH:
 - A sub-agent that works there, also only to check files, needs worker_role "implementer"; the read-only roles cannot run commands there`;
     }
 
+    if (hasAnyVisibleTools("gpu_rent")) {
+      descriptions += `
+
+Renting a GPU machine with the user's cloud account:
+- gpu_rental_offers: Prices, with time and cost for your estimate of the work
+- gpu_rent: Asks the user, rents one and waits until it is ready. gpu_rental_extend: Asks for more money
+- gpu_rental_status: Cost so far, budget left and when the budget ends the machine
+- gpu_end_rental: Ends it once its files are downloaded, and returns the real cost. Always do this when the work is done`;
+    }
+
     if (this.studioSeat && hasAnyVisibleTools("studio_status")) {
       descriptions +=
         this.studioSeat !== "film"
@@ -6311,7 +6367,7 @@ Studio project team
 - Use studio_job_start, studio_job_status and studio_job_stop for authorized Linux jobs.`
           : `
 
-Film crew (you are one of several agents working on a film in CoWork's Studio):
+Film crew (you are one of several agents working on a film in CoWork OS's Studio):
 - studio_status, studio_inbox: See the film, the shots and the crew, and read messages for you, at the start of a turn
 - studio_send / studio_wait: Write to other agents or the director, and wait for an answer you need
 - studio_claim / studio_release: Reserve a shot, a file or this computer's graphics card before you work on it
@@ -6394,7 +6450,11 @@ ${
 Chronicle Screen Context:
 - screen_context_resolve: Resolve vague references like "this", "that", "same doc", or "why is this failing?" from the local recent-screen buffer without sending screenshots to external providers
 
-Computer Use Tools (macOS native GUI, preferred over run_applescript for normal app interaction):
+Computer Use Tools (${
+        process.platform === "linux"
+          ? "apps on the person's Linux desktop"
+          : "macOS native GUI, preferred over run_applescript for normal app interaction"
+      }):
 - screenshot: Capture the current controlled native app window first; retarget with app/windowTitle when switching windows
 - click: Click inside the latest controlled-window screenshot using window-relative coordinates
 - double_click: Double-click inside the latest controlled-window screenshot
@@ -6402,7 +6462,7 @@ Computer Use Tools (macOS native GUI, preferred over run_applescript for normal 
 - drag: Drag through a screenshot-relative path inside the current controlled window
 - scroll: Scroll inside the current controlled window using screenshot-relative coordinates
 - type_text: Type into the currently focused native app control
-- keypress: Press key chords like Return, Escape, or Cmd shortcuts in the current controlled window
+- keypress: Press key chords like Return, Escape, or ${process.platform === "linux" ? "Ctrl" : "Cmd"} shortcuts in the current controlled window
 - wait: Pause briefly, then refresh the controlled-window screenshot`
     : ""
 }
@@ -7187,6 +7247,12 @@ ${skillDescriptions}`;
     if (name === "stop_process") return await this.shellTools.stopBackgroundProcess(input);
     if (isGpuToolName(name))
       return await this.gpuMachineTools.execute(
+        name,
+        input,
+        _runtime?.signal instanceof AbortSignal ? _runtime.signal : undefined,
+      );
+    if (isGpuRentalToolName(name))
+      return await this.gpuRentalTools.execute(
         name,
         input,
         _runtime?.signal instanceof AbortSignal ? _runtime.signal : undefined,
@@ -9934,6 +10000,15 @@ ${skillDescriptions}`;
 
     if (action === "create") {
       const draftSkill = input.draft_skill || {};
+      // The draft is shown in the conversation and stored with the task's events.
+      if (containsSecret(JSON.stringify(draftSkill))) {
+        return {
+          success: false,
+          action,
+          message: "draft_skill contains a password, key or token. Leave it out and try again.",
+        };
+      }
+      const drafts = new SkillDraftService(this.daemon);
       const createResult = await proposalService.create({
         problemStatement: input.problem_statement || "",
         evidence: input.evidence || [],
@@ -9949,6 +10024,7 @@ ${skillDescriptions}`;
           parameters: draftSkill.parameters,
           enabled: draftSkill.enabled,
         },
+        ...drafts.agentOffer(this.taskId),
       });
 
       if (createResult.blocked) {
@@ -9986,13 +10062,16 @@ ${skillDescriptions}`;
           requiredTools: createResult.proposal.requiredTools,
           draftSkillId: createResult.proposal.draftSkill.id,
         });
+        drafts.announce(createResult.proposal);
       }
 
       return {
         success: true,
         action,
         proposal: createResult.proposal,
-        message: "Skill proposal created and awaiting approval.",
+        message:
+          "The user now sees this draft in the conversation with Save, Edit and Not now, and decides there. " +
+          "Do not call approve unless they ask you to. No skill exists until they save it.",
       };
     }
 
@@ -10048,27 +10127,30 @@ ${skillDescriptions}`;
         };
       }
 
-      const placeholderIssues = this.validateSkillPlaceholderIntegrity(
-        proposal.draftSkill.prompt,
-        proposal.draftSkill.parameters,
-      );
-      if (placeholderIssues.length > 0) {
-        return {
-          success: false,
-          action,
-          message: "Draft skill has placeholder validation errors.",
-          placeholder_issues: placeholderIssues,
-        };
-      }
-
-      const skillLoader = this.getSkillLoader();
-      const existing = skillLoader.getSkill(proposal.draftSkill.id);
       // Approved proposals materialize in this workspace's skill folder, the one this
       // task's workspace view of the loader reads. Nothing is written until the user
       // approves, and other workspaces never see the saved skill.
-      const materializationPath =
-        existing?.filePath ||
-        path.join(this.workspace.path, "skills", `${proposal.draftSkill.id}.json`);
+      const skillLoader = this.getSkillLoader();
+      const planned = planSkillSave(skillLoader, this.workspace.path, proposal.draftSkill, {
+        replace: true,
+      });
+      if ("refused" in planned) {
+        return planned.refused.reason === "placeholders"
+          ? {
+              success: false,
+              action,
+              message: "Draft skill has placeholder validation errors.",
+              placeholder_issues: planned.refused.issues,
+            }
+          : {
+              success: false,
+              action,
+              message:
+                `Cannot apply proposal to bundled skill '${planned.refused.skillId}'. ` +
+                "Duplicate the skill first or choose a different id.",
+            };
+      }
+      const { existing, path: materializationPath } = planned.plan;
       try {
         await this.assertSkillFilesystemAccess(
           materializationPath,
@@ -10081,16 +10163,6 @@ ${skillDescriptions}`;
           action,
           message: `Skill materialization access denied: ${String(error)}`,
           path: materializationPath,
-        };
-      }
-
-      if (existing?.source === "bundled") {
-        return {
-          success: false,
-          action,
-          message:
-            `Cannot apply proposal to bundled skill '${existing.id}'. ` +
-            "Duplicate the skill first or choose a different id.",
         };
       }
 
@@ -10117,39 +10189,28 @@ ${skillDescriptions}`;
         };
       }
 
-      let materializedSkill: Any;
-      if (existing) {
-        materializedSkill = await skillLoader.updateSkill(existing.id, {
-          name: proposal.draftSkill.name,
-          description: proposal.draftSkill.description,
-          prompt: proposal.draftSkill.prompt,
-          icon: proposal.draftSkill.icon,
-          category: proposal.draftSkill.category,
-          parameters: proposal.draftSkill.parameters,
-          enabled: proposal.draftSkill.enabled,
-        });
-      } else {
-        materializedSkill = await skillLoader.createWorkspaceSkill({
-          id: proposal.draftSkill.id,
-          name: proposal.draftSkill.name,
-          description: proposal.draftSkill.description,
-          prompt: proposal.draftSkill.prompt,
-          icon: proposal.draftSkill.icon || "",
-          category: proposal.draftSkill.category || "Custom",
-          parameters: proposal.draftSkill.parameters,
-          enabled: proposal.draftSkill.enabled !== false,
-        });
+      // The user may have decided on the draft's card while this request was open.
+      const saved = await proposalService.exclusively(proposal.id, async () => {
+        if ((await proposalService.get(proposal.id))?.status !== "pending") return "decided";
+        const skill = await writePlannedSkill(skillLoader, planned.plan, proposal.draftSkill);
+        return skill && { skill, record: await proposalService.approve(proposal.id, skill.id) };
+      });
+      if (saved === "decided") {
+        return {
+          success: false,
+          action,
+          message: `The user already decided on proposal '${proposal.id}' in the conversation.`,
+        };
       }
-
-      if (!materializedSkill) {
+      if (!saved) {
         return {
           success: false,
           action,
           message: "Failed to materialize skill from proposal",
         };
       }
-
-      const approved = await proposalService.approve(proposal.id, materializedSkill.id);
+      const { skill: materializedSkill, record: approved } = saved;
+      if (approved) new SkillDraftService(this.daemon).announce(approved, "updated");
       this.daemon.logEvent(this.taskId, "log", {
         message: `Approved skill proposal '${proposal.id}' and materialized skill '${materializedSkill.id}'`,
         proposalId: proposal.id,
@@ -10189,6 +10250,7 @@ ${skillDescriptions}`;
         };
       }
 
+      new SkillDraftService(this.daemon).announce(rejected, "updated");
       this.daemon.logEvent(this.taskId, "log", {
         message: `Rejected skill proposal '${proposalId}'`,
         proposalId,
@@ -10272,31 +10334,6 @@ ${skillDescriptions}`;
       action,
       message: `Unsupported skill_proposal action: ${action}`,
     };
-  }
-
-  private validateSkillPlaceholderIntegrity(prompt: string, parameters?: Any[]): string[] {
-    const text = String(prompt || "");
-    const placeholders = new Set<string>();
-    const placeholderPattern = /{{\s*([a-zA-Z0-9_]+)\s*}}/g;
-    for (const match of text.matchAll(placeholderPattern)) {
-      if (match[1]) placeholders.add(match[1].trim());
-    }
-
-    const parameterNames = new Set(
-      Array.isArray(parameters)
-        ? parameters
-            .map((param) => String(param?.name || "").trim())
-            .filter((name) => Boolean(name))
-        : [],
-    );
-
-    const issues: string[] = [];
-    for (const placeholder of placeholders) {
-      if (!parameterNames.has(placeholder)) {
-        issues.push(`Missing parameter definition for placeholder {{${placeholder}}}`);
-      }
-    }
-    return issues;
   }
 
   /**
@@ -11130,6 +11167,7 @@ ${skillDescriptions}`;
         name: "skill_proposal",
         description:
           "Manage approval-gated skill proposals. Create proposals for missing capabilities, list pending proposals, evaluate drafts, and approve/reject proposals. " +
+          "create shows the draft in the conversation, where the user saves, edits or declines it; don't call approve afterwards unless they ask you to. " +
           "approve asks the user to review the draft and saves the skill only if they approve it; a declined proposal stays pending.",
         input_schema: {
           type: "object",
@@ -17403,7 +17441,7 @@ ${skillDescriptions}`;
         description:
           "Set or change the assistant's name. Use this when the user wants to give you a name, rename you, or asks " +
           '"what should I call you?" The name will be remembered and used in all future interactions. ' +
-          'Default name is "CoWork" if not customized.',
+          'Default name is "CoWork OS" if not customized.',
         input_schema: {
           type: "object",
           properties: {
@@ -17578,7 +17616,7 @@ ${skillDescriptions}`;
       {
         name: "acp_discover",
         description:
-          "Discover ACP/A2A agents that CoWork can delegate work to. Use this before selecting acp_agent_id for spawn_agent or orchestrate_agents.",
+          "Discover ACP/A2A agents that CoWork OS can delegate work to. Use this before selecting acp_agent_id for spawn_agent or orchestrate_agents.",
         input_schema: {
           type: "object",
           properties: {
@@ -17642,7 +17680,7 @@ ${skillDescriptions}`;
             acp_agent_id: {
               type: "string",
               description:
-                "Optional ACP agent ID returned by acp_discover. When provided, CoWork routes the task to that ACP/A2A agent instead of picking a generic sub-agent.",
+                "Optional ACP agent ID returned by acp_discover. When provided, CoWork OS routes the task to that ACP/A2A agent instead of picking a generic sub-agent.",
             },
             personality: {
               type: "string",
@@ -17667,7 +17705,7 @@ ${skillDescriptions}`;
               type: "string",
               enum: ["native", "acpx"],
               description:
-                'Execution runtime for the spawned agent. "native" uses CoWork\'s built-in executor, "acpx" proposes a specific external runtime_agent (each a CLI the user installed) and asks the user to review the brief. Use only for an explicitly requested external handoff. Do not send secrets or unrelated context.',
+                'Execution runtime for the spawned agent. "native" uses CoWork OS\'s built-in executor, "acpx" proposes a specific external runtime_agent (each a CLI the user installed) and asks the user to review the brief. Use only for an explicitly requested external handoff. Do not send secrets or unrelated context.',
             },
             runtime_agent: {
               type: "string",

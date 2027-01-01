@@ -5,6 +5,7 @@
  * Settings are stored encrypted in the database using SecureSettingsRepository.
  */
 
+import { normalizeColorThemes } from "../../shared/color-themes";
 import { normalizeTypography } from "../../shared/typography";
 import * as fs from "fs";
 import * as path from "path";
@@ -30,7 +31,7 @@ const DEV_LOG_SETTINGS_FILE = path.join(".cowork", "dev-log-settings.json");
 
 const DEFAULT_SETTINGS: AppearanceSettings = {
   themeMode: "system",
-  visualTheme: "warm",
+  visualTheme: "calm",
   accentColor: "cyan",
   transparencyEffectsEnabled: true,
   uiDensity: "focused",
@@ -180,6 +181,7 @@ export class AppearanceManager {
       if (!isValidThemeMode(settings.themeMode)) {
         settings.themeMode = DEFAULT_SETTINGS.themeMode;
       }
+      // Also moves people off the removed Terminal style.
       if (!isValidVisualTheme(settings.visualTheme)) {
         settings.visualTheme = DEFAULT_SETTINGS.visualTheme;
       }
@@ -248,6 +250,7 @@ export class AppearanceManager {
     }
 
     settings.typography = normalizeTypography(settings.typography);
+    settings.colorThemes = normalizeColorThemes(settings.colorThemes);
     this.cachedSettings = settings;
     syncDevLogSettingsFile(settings.devRunLoggingEnabled === true);
 
@@ -352,6 +355,7 @@ export class AppearanceManager {
           : existingSettings.themeMode,
         visualTheme: normalizedVisualTheme,
         typography: normalizeTypography(settings.typography, existingSettings.typography),
+        colorThemes: normalizeColorThemes(settings.colorThemes, existingSettings.colorThemes),
         accentColor: isValidAccentColor(settings.accentColor)
           ? settings.accentColor
           : existingSettings.accentColor,
@@ -466,7 +470,7 @@ function isValidThemeMode(value: unknown): value is ThemeMode {
 }
 
 function isValidVisualTheme(value: unknown): value is VisualTheme {
-  return value === "terminal" || value === "warm" || value === "oblivion" || value === "calm";
+  return value === "warm" || value === "oblivion" || value === "calm";
 }
 
 function isValidAccentColor(value: unknown): value is AccentColor {
